@@ -29,14 +29,14 @@ parameter_codes <- if (length(parameter_arg)) {
   strsplit(sub("^--parameters=", "", parameter_arg[1]), ",", fixed = TRUE)[[1]]
 } else {
   c(
-    "88101", "88502", "81102", "42602", "44201", "42401", "42101",
+    "88101", "88502", "81102", "85101", "42602", "44201", "42401", "42101",
     "62101", "62201"
   )
 }
 parameter_codes <- unique(trimws(parameter_codes))
 pm25_parameter_codes <- c("88101", "88502")
 supplemental_parameter_codes <- c(
-  "81102", "42602", "44201", "42401", "42101", "62101", "62201"
+  "81102", "85101", "42602", "44201", "42401", "42101", "62101", "62201"
 )
 supported_parameter_codes <- c(pm25_parameter_codes, supplemental_parameter_codes)
 if (!length(parameter_codes) || any(!parameter_codes %in% supported_parameter_codes)) {

@@ -838,7 +838,8 @@ tceq_dashboard_server <- function(
               "remain unchanged.",
               if (identical(selected_measurement(), "pm10")) {
                 paste(
-                  "TCEQ PM10 is parameter 81102 at standard conditions and is",
+                  "TCEQ PM10 prefers parameter 81102 at standard conditions and",
+                  "uses 85101 at local conditions as a documented fallback. It is",
                   "not method-equivalent to the AQMesh scaled PM10 field."
                 )
               } else ""

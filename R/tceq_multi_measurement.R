@@ -5,23 +5,33 @@
 tceq_supplemental_measurement_catalog <- function() {
   tibble::tribble(
     ~parameter_code, ~key, ~parameter_label, ~native_unit, ~display_unit,
-    ~value_column, ~flag_column, ~count_column,
-    "81102", "pm10", "PM10", "ug/cu meter (25 c)", "ug/m3",
+    ~value_column, ~flag_column, ~count_column, ~parameter_priority,
+    ~measurement_basis,
+    "81102", "pm10", "PM10 (standard conditions)", "ug/cu meter (25 c)", "ug/m3",
     "composite_pm10_ug_m3", "pm10_flag_summary", "pm10_contributing_records",
+    1L, "standard_conditions",
+    "85101", "pm10", "PM10 (local conditions)",
+    "micrograms per cubic meter (local conditions)", "ug/m3",
+    "composite_pm10_ug_m3", "pm10_flag_summary", "pm10_contributing_records",
+    2L, "local_conditions",
     "42602", "no2", "Nitrogen dioxide (NO2)", "parts per billion", "ppb",
     "composite_no2_ppb", "no2_flag_summary", "no2_contributing_records",
+    1L, NA_character_,
     "44201", "o3", "Ozone (O3)", "parts per billion", "ppb",
     "composite_o3_ppb", "o3_flag_summary", "o3_contributing_records",
+    1L, NA_character_,
     "42401", "so2", "Sulfur dioxide (SO2)", "parts per billion", "ppb",
     "composite_so2_ppb", "so2_flag_summary", "so2_contributing_records",
+    1L, NA_character_,
     "42101", "co", "Carbon monoxide (CO)", "parts per million", "ppm",
     "composite_co_ppm", "co_flag_summary", "co_contributing_records",
+    1L, NA_character_,
     "62101", "temperature", "Outdoor temperature", "degrees Fahrenheit", "degrees C",
     "composite_temperature_c", "temperature_flag_summary",
-    "temperature_contributing_records",
+    "temperature_contributing_records", 1L, NA_character_,
     "62201", "humidity", "Relative humidity", "percent", "percent",
     "composite_relative_humidity_percent", "humidity_flag_summary",
-    "humidity_contributing_records"
+    "humidity_contributing_records", 1L, NA_character_
   )
 }
 
@@ -51,6 +61,7 @@ tceq_clean_supplemental_measurement <- function(
   bounds <- switch(
     parameter_code,
     "81102" = c(0, 5000),
+    "85101" = c(0, 5000),
     "42602" = c(0, 1000),
     "44201" = c(0, 1000),
     "42401" = c(0, 10000),
@@ -263,25 +274,72 @@ tceq_build_supplemental_hourly <- function(raw) {
   tceq_assert_columns(raw, required, "Imported supplemental TCEQ data")
   catalog <- tceq_supplemental_measurement_catalog()
   keys <- c("aqs_site_id", "site_name", "date", "hour", "hour_lstd", "datetime_lstd")
-  pieces <- lapply(seq_len(nrow(catalog)), function(i) {
-    spec <- catalog[i, , drop = FALSE]
-    x <- raw[raw$parameter_code == spec$parameter_code[[1]], , drop = FALSE]
+  measurement_specs <- catalog |>
+    dplyr::distinct(
+      .data$key, .data$value_column, .data$flag_column, .data$count_column
+    )
+  pieces <- lapply(seq_len(nrow(measurement_specs)), function(i) {
+    spec <- measurement_specs[i, , drop = FALSE]
+    code_specs <- catalog |>
+      dplyr::filter(.data$key == spec$key[[1]]) |>
+      dplyr::select(
+        "parameter_code", "parameter_priority", "measurement_basis"
+      )
+    x <- raw |>
+      dplyr::filter(.data$parameter_code %in% code_specs$parameter_code) |>
+      dplyr::left_join(code_specs, by = "parameter_code") |>
+      dplyr::mutate(finite_value = is.finite(.data$measurement_value))
     if (!nrow(x)) return(NULL)
-    status <- x |>
+
+    finite_selection <- x |>
+      dplyr::filter(.data$finite_value) |>
+      dplyr::arrange(
+        dplyr::across(dplyr::all_of(keys)), .data$parameter_priority
+      ) |>
       dplyr::group_by(dplyr::across(dplyr::all_of(keys))) |>
       dplyr::summarise(
-        flag_summary = tceq_collapse_values(.data$value_flag),
-        has_qa_value = any(is.finite(.data$measurement_value) & .data$regulatory_qa %in% TRUE),
-        has_nonqa_value = any(is.finite(.data$measurement_value) & .data$regulatory_qa %in% FALSE),
+        selected_parameter_code = dplyr::first(.data$parameter_code),
+        selected_parameter_priority = dplyr::first(.data$parameter_priority),
+        selected_measurement_basis = dplyr::first(.data$measurement_basis),
         .groups = "drop"
       )
-    selected <- x |>
+    missing_selection <- x |>
+      dplyr::anti_join(finite_selection, by = keys) |>
+      dplyr::arrange(
+        dplyr::across(dplyr::all_of(keys)), .data$parameter_priority
+      ) |>
+      dplyr::group_by(dplyr::across(dplyr::all_of(keys))) |>
+      dplyr::summarise(
+        selected_parameter_code = dplyr::first(.data$parameter_code),
+        selected_parameter_priority = dplyr::first(.data$parameter_priority),
+        selected_measurement_basis = dplyr::first(.data$measurement_basis),
+        .groups = "drop"
+      )
+    selection <- dplyr::bind_rows(finite_selection, missing_selection)
+    selected_records <- x |>
+      dplyr::inner_join(
+        selection |>
+          dplyr::rename(parameter_code = "selected_parameter_code"),
+        by = c(keys, "parameter_code")
+      )
+    status <- selected_records |>
+      dplyr::group_by(dplyr::across(dplyr::all_of(keys))) |>
+      dplyr::summarise(
+        selected_parameter_code = dplyr::first(.data$parameter_code),
+        selected_parameter_priority = dplyr::first(.data$selected_parameter_priority),
+        selected_measurement_basis = dplyr::first(.data$selected_measurement_basis),
+        flag_summary = tceq_collapse_values(.data$value_flag),
+        has_qa_value = any(.data$finite_value & .data$regulatory_qa %in% TRUE),
+        has_nonqa_value = any(.data$finite_value & .data$regulatory_qa %in% FALSE),
+        .groups = "drop"
+      )
+    selected <- selected_records |>
       dplyr::left_join(
         status |> dplyr::select(dplyr::all_of(c(keys, "has_qa_value"))),
         by = keys
       ) |>
       dplyr::filter(
-        is.finite(.data$measurement_value),
+        .data$finite_value,
         !.data$has_qa_value | .data$regulatory_qa %in% TRUE
       ) |>
       dplyr::group_by(dplyr::across(dplyr::all_of(keys))) |>
@@ -296,11 +354,15 @@ tceq_build_supplemental_hourly <- function(raw) {
         qa_fallback = is.finite(.data$composite_value) &
           !.data$has_qa_value & .data$has_nonqa_value,
         qa_status_unavailable = is.finite(.data$composite_value) &
-          !.data$has_qa_value & !.data$has_nonqa_value
+          !.data$has_qa_value & !.data$has_nonqa_value,
+        parameter_fallback = is.finite(.data$composite_value) &
+          .data$selected_parameter_priority > min(code_specs$parameter_priority)
       ) |>
       dplyr::select(
         dplyr::all_of(keys), "composite_value", "contributing_records",
-        "flag_summary", "qa_fallback", "qa_status_unavailable"
+        "flag_summary", "qa_fallback", "qa_status_unavailable",
+        "selected_parameter_code", "selected_measurement_basis",
+        "parameter_fallback"
       )
     names(result)[names(result) == "composite_value"] <- spec$value_column[[1]]
     names(result)[names(result) == "contributing_records"] <- spec$count_column[[1]]
@@ -308,6 +370,15 @@ tceq_build_supplemental_hourly <- function(raw) {
     names(result)[names(result) == "qa_fallback"] <- paste0("tceq_", spec$key[[1]], "_qa_fallback")
     names(result)[names(result) == "qa_status_unavailable"] <- paste0(
       "tceq_", spec$key[[1]], "_qa_status_unavailable"
+    )
+    names(result)[names(result) == "selected_parameter_code"] <- paste0(
+      "tceq_", spec$key[[1]], "_parameter_code"
+    )
+    names(result)[names(result) == "selected_measurement_basis"] <- paste0(
+      "tceq_", spec$key[[1]], "_measurement_basis"
+    )
+    names(result)[names(result) == "parameter_fallback"] <- paste0(
+      "tceq_", spec$key[[1]], "_parameter_fallback"
     )
     result
   })
@@ -378,7 +449,7 @@ tceq_merge_supplemental_hourly <- function(primary, supplemental) {
     ) |>
     dplyr::select(-"site_name.supplemental") |>
     dplyr::arrange(.data$date, .data$hour)
-  count_columns <- tceq_supplemental_measurement_catalog()$count_column
+  count_columns <- unique(tceq_supplemental_measurement_catalog()$count_column)
   for (column in intersect(count_columns, names(merged))) {
     merged[[column]] <- dplyr::coalesce(as.integer(merged[[column]]), 0L)
   }

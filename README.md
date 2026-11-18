@@ -64,13 +64,14 @@ set from the official CAMS menu and parameter availability rather than relying
 on a fixed list. The TCEQ PM2.5 site-hour composite prefers regulatory
 parameter 88101 and uses acceptable parameter 88502 only when no finite 88101
 measurement is available. Across the full station universe, TCEQ site bundles
-retain PM10 (81102), NO2 (42602), O3 (44201), SO2 (42401), CO (42101), outdoor
-temperature (62101), and relative humidity (62201) where reported;
+retain PM10 (81102 with 85101 fallback), NO2 (42602), O3 (44201), SO2 (42401),
+CO (42101), outdoor temperature (62101), and relative humidity (62201) where reported;
 regulatory-QA records are preferred and temperature is converted from °F to
 °C. PM2.5 events remain limited to sites with PM2.5, while Spatial explorer
 uses all sites with the selected measurement. TCEQ 81102 PM10 is reported at
-standard conditions and is not treated as method-equivalent to the AQMesh
-scaled PM10 field. Clearly implausible numeric values are retained in the raw
+standard conditions; 85101 PM10 is reported at local conditions and is used
+only as a provenance-labeled fallback. Neither is treated as method-equivalent
+to the AQMesh scaled PM10 field. Clearly implausible numeric values are retained in the raw
 archive but excluded from dashboard composites. Dallas calculations use the City's
 scaled PM2.5, PM10, NO2, O3, SO2, CO, TVOC, temperature, and humidity fields and retain the
 latest append-date revision for each pod-hour. Measurement-specific QA excludes
@@ -121,7 +122,7 @@ Rscript --vanilla scripts/08h_prepare_combined_pm25_dashboard.R
 
 Parameter 88101 remains primary at each site-hour; parameter 88502 is retained
 and used only as a fallback. The same acquisition script downloads TCEQ 81102,
-42602, 44201, 42401, 42101, 62101, and 62201 streams across every DFW site
+85101, 42602, 44201, 42401, 42101, 62101, and 62201 streams across every DFW site
 where TCEQ reports at least one supported measurement. Raw parameter codes,
 units, POCs, report tables, QA statements,
 flags, and source filenames remain available for diagnostics. The Dallas

@@ -84,6 +84,9 @@ supplemental_clean_gas <- tceq_clean_supplemental_measurement(
 supplemental_clean_co <- tceq_clean_supplemental_measurement(
   c("0.8", "-0.1", "101"), "42101"
 )
+supplemental_clean_pm10_lc <- tceq_clean_supplemental_measurement(
+  c("42", "-1", "QAS"), "85101"
+)
 supplemental_clean_temperature <- tceq_clean_supplemental_measurement(
   c("32", "-4"), "62101"
 )
@@ -103,11 +106,43 @@ stopifnot(
   supplemental_clean_co$normalized_value[1] == 0.8,
   supplemental_clean_co$flag[2] == "NEG",
   supplemental_clean_co$flag[3] == "OUT_OF_RANGE",
+  supplemental_clean_pm10_lc$normalized_value[1] == 42,
+  supplemental_clean_pm10_lc$flag[2] == "NEG",
+  supplemental_clean_pm10_lc$flag[3] == "QAS",
   supplemental_clean_temperature$normalized_value[1] == 0,
   abs(supplemental_clean_temperature$normalized_value[2] + 20) < 1e-8,
   supplemental_temperature_sd$normalized_value == 5,
   all(is.na(supplemental_out_of_range$normalized_value)),
   all(supplemental_out_of_range$flag == "OUT_OF_RANGE")
+)
+supplemental_pm10_raw_test <- tibble::tibble(
+  aqs_site_id = "48_113_9999", site_name = "PM10 priority test",
+  date = as.Date("2024-01-01"), hour = c(0L, 0L, 1L, 1L),
+  hour_lstd = c("00:00", "00:00", "01:00", "01:00"),
+  datetime_lstd = tceq_lstd_datetime(
+    as.Date("2024-01-01"), c(0L, 0L, 1L, 1L)
+  ),
+  parameter_code = c("81102", "85101", "81102", "85101"),
+  measurement_value = c(30, 40, NA, 42),
+  value_flag = c(NA, NA, "QAS", NA),
+  regulatory_qa = c(FALSE, TRUE, FALSE, TRUE)
+)
+supplemental_pm10_hourly_test <- tceq_build_supplemental_hourly(
+  supplemental_pm10_raw_test
+)
+stopifnot(
+  supplemental_pm10_hourly_test$composite_pm10_ug_m3[1] == 30,
+  supplemental_pm10_hourly_test$tceq_pm10_parameter_code[1] == "81102",
+  supplemental_pm10_hourly_test$tceq_pm10_measurement_basis[1] ==
+    "standard_conditions",
+  !supplemental_pm10_hourly_test$tceq_pm10_parameter_fallback[1],
+  supplemental_pm10_hourly_test$tceq_pm10_qa_fallback[1],
+  supplemental_pm10_hourly_test$composite_pm10_ug_m3[2] == 42,
+  supplemental_pm10_hourly_test$tceq_pm10_parameter_code[2] == "85101",
+  supplemental_pm10_hourly_test$tceq_pm10_measurement_basis[2] ==
+    "local_conditions",
+  supplemental_pm10_hourly_test$tceq_pm10_parameter_fallback[2],
+  !supplemental_pm10_hourly_test$tceq_pm10_qa_fallback[2]
 )
 supplemental_raw_test <- tibble::tibble(
   aqs_site_id = "48_113_0069", site_name = "Dallas Hinton St.",

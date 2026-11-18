@@ -258,10 +258,22 @@ copy_cache_snapshot <- function(from, to) {
     deployment_manifest, file.path(temporary, "deployment_manifest.json"),
     pretty = TRUE, auto_unbox = TRUE
   )
-  if (dir.exists(to)) unlink(to, recursive = TRUE)
-  if (!file.rename(temporary, to)) {
-    stop("Could not atomically replace the deployment cache at ", to, ".")
+  # Preserve the canonical directory itself. OneDrive can interpret a
+  # delete-and-rename directory swap as a sync conflict and rename the new
+  # snapshot to "deploy_cache 2", leaving the tracked path absent.
+  dir.create(to, recursive = TRUE, showWarnings = FALSE)
+  existing <- list.files(
+    to, all.files = TRUE, full.names = TRUE, no.. = TRUE
+  )
+  if (length(existing)) unlink(existing, recursive = TRUE)
+  staged <- list.files(
+    temporary, all.files = TRUE, full.names = TRUE, no.. = TRUE
+  )
+  copied <- file.copy(staged, to, recursive = TRUE, overwrite = TRUE)
+  if (length(copied) != length(staged) || any(!copied)) {
+    stop("Could not replace the deployment cache contents at ", to, ".")
   }
+  unlink(temporary, recursive = TRUE)
   invisible(to)
 }
 

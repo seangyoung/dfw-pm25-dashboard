@@ -166,7 +166,7 @@ for (site_id in site_ids) {
     dplyr::filter(.data$aqs_site_id == site_id)
   hourly$site_name <- metadata$site_name[[1]]
   bundle <- list(
-    schema_version = 6L,
+    schema_version = 7L,
     metadata = metadata,
     hourly = tibble::as_tibble(hourly),
     daily = tibble::as_tibble(daily),
@@ -242,7 +242,7 @@ atomic_write_csv(station_index, file.path(cache_dir, "station_index.csv"))
 atomic_write_csv(event_index, file.path(cache_dir, "event_index.csv"))
 
 manifest <- list(
-  schema_version = 6L,
+  schema_version = 7L,
   generated_at_utc = format(Sys.time(), tz = "UTC", usetz = TRUE),
   raw_data_dir = normalizePath(raw_dir, winslash = "/"),
   raw_manifest_path = normalizePath(raw_manifest_path, winslash = "/"),
@@ -273,7 +273,8 @@ manifest <- list(
     ),
     parameter_priority = c("88101", "88502"),
     supplemental_parameters = list(
-      pm10 = "81102 (ug/m3)", no2 = "42602 (ppb)", o3 = "44201 (ppb)",
+      pm10 = "81102 STP with 85101 local-conditions fallback (ug/m3)",
+      no2 = "42602 (ppb)", o3 = "44201 (ppb)",
       so2 = "42401 (ppb)", co = "42101 (ppm)",
       temperature = "62101 (degrees F converted to degrees C)",
       humidity = "62201 (percent)"

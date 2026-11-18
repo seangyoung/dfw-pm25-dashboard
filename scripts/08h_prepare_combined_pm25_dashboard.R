@@ -355,7 +355,7 @@ regional_files <- c(
 regional_hourly_files <- regional_hourly$index$years$file
 all_regional_files <- c(regional_files, regional_hourly_files)
 manifest <- list(
-  schema_version = 10L,
+  schema_version = 11L,
   generated_at_utc = format(Sys.time(), tz = "UTC", usetz = TRUE),
   data_sources = c("TCEQ", "Dallas AQMesh"),
   source_counts = as.list(table(station_index$data_source)),
@@ -373,7 +373,7 @@ manifest <- list(
     parameter_priority = c("88101", "88502"),
     analytical_values = list(
       pm25 = "88101 with 88502 fallback in µg/m³",
-      pm10 = "81102 in µg/m³",
+      pm10 = "81102 STP with 85101 local-conditions fallback in µg/m³",
       no2 = "42602 in ppb",
       o3 = "44201 in ppb",
       so2 = "42401 in ppb",
