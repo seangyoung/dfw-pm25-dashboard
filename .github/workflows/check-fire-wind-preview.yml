@@ -1,0 +1,19 @@
+name: Check Fire and wind preview
+
+'on':
+  push:
+    branches:
+      - feature/fire-wind-explorer
+
+permissions:
+  contents: read
+
+jobs:
+  check-preview-inputs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the Fire and wind snapshot
+        run: |
+          test -s tceq_pm25_dashboard/fire_context.rds
+          test -s R/fire_wind_app.R
