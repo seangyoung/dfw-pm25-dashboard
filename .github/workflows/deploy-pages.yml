@@ -6,7 +6,12 @@ name: Deploy DFW PM2.5 dashboard to GitHub Pages
     branches:
       - main
       - feature/multi-pollutant-dashboard
-      - feature/fire-wind-explorer
+  # Pages environment protection allows deployments from main and the
+  # multi-pollutant branch. This event runs the publishing workflow on main.
+  workflow_run:
+    workflows: ["Check Fire and wind preview"]
+    branches: [feature/fire-wind-explorer]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -20,6 +25,9 @@ concurrency:
 
 jobs:
   build:
+    if: >-
+      (github.ref_name == 'main' || github.ref_name == 'feature/multi-pollutant-dashboard') &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
