@@ -47,6 +47,8 @@ source(file.path(root, "R", "tceq_pm25_dashboard.R"))
 source(file.path(root, "R", "dallas_aqmesh.R"))
 source(file.path(root, "R", "pm25_regional.R"))
 source(file.path(root, "R", "tceq_pm25_dashboard_app.R"))
+source(file.path(root, "R", "fire_wind.R"))
+source(file.path(root, "R", "fire_wind_app.R"))
 require_packages(c(
   "bslib", "dplyr", "DT", "ggplot2", "htmltools", "jsonlite", "leaflet",
   "plotly", "purrr", "readr", "scales", "shiny", "tibble", "tidyr",
@@ -111,6 +113,23 @@ if (length(max_cached_sites) != 1L || is.na(max_cached_sites) ||
   max_cached_sites <- 3L
 }
 load_bundle <- tceq_dashboard_bundle_loader(cache_dir, max_cached_sites)
+
+fire_context_paths <- file.path(c(app_dir, root), "fire_context.rds")
+fire_context_path <- fire_context_paths[file.exists(fire_context_paths)][1]
+fire_context_available <- !is.na(fire_context_path)
+fire_stations <- tceq_dashboard_pm25_sites(station_index)
+fire_stations <- fire_stations[
+  fire_stations$first_date <= as.Date("2024-12-30") &
+    fire_stations$last_date >= as.Date("2023-01-01"), , drop = FALSE
+]
+fire_context_available <- fire_context_available && nrow(fire_stations) > 0L
+load_fire_context <- local({
+  context <- NULL
+  function() {
+    if (is.null(context)) context <<- readRDS(fire_context_path)
+    context
+  }
+})
 
 regional_cache_files <- c(
   daily = "regional_daily.rds", reach = "regional_reach.rds",
@@ -371,9 +390,14 @@ ui <- bslib::page_sidebar(
   ),
   sidebar = bslib::sidebar(
     width = 370,
+    if (fire_context_available) shiny::conditionalPanel(
+      condition = "input.dashboard_tabs == 'fire_wind'",
+      fire_context_controls("fire_context", fire_stations)
+    ),
     shiny::conditionalPanel(
       condition = paste(
         "input.dashboard_tabs != 'spatial' &&",
+        "input.dashboard_tabs != 'fire_wind' &&",
         "!(input.dashboard_tabs == 'events' && input.event_tabs != 'single_site')"
       ),
       shiny::selectInput(
@@ -616,6 +640,7 @@ ui <- bslib::page_sidebar(
   ),
   bslib::navset_card_tab(
     id = "dashboard_tabs",
+    selected = if (fire_context_available) "fire_wind" else "site_overview",
     bslib::nav_panel(
       "Site Overview", value = "site_overview",
       bslib::navset_card_tab(
@@ -857,6 +882,7 @@ ui <- bslib::page_sidebar(
         )
       )
     ),
+    if (fire_context_available) fire_context_panel("fire_context"),
     bslib::nav_panel(
       "Data quality",
       shiny::uiOutput("quality_summary"),
@@ -883,7 +909,7 @@ ui <- bslib::page_sidebar(
   )
 )
 
-server <- tceq_dashboard_server(
+dashboard_server <- tceq_dashboard_server(
   station_index = station_index,
   event_index = event_index,
   load_bundle = load_bundle,
@@ -892,5 +918,15 @@ server <- tceq_dashboard_server(
   load_regional = load_regional,
   regional_available = regional_available
 )
+
+server <- function(input, output, session) {
+  dashboard_server(input, output, session)
+  if (fire_context_available) {
+    fire_context_server(
+      "fire_context", shiny::reactive(identical(input$dashboard_tabs, "fire_wind")),
+      fire_stations, load_bundle, load_fire_context
+    )
+  }
+}
 
 shiny::shinyApp(ui, server)

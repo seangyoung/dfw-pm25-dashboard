@@ -57,6 +57,35 @@ assignments, causal source attribution, or regulatory determinations.
 
 ## Data and provenance
 
+### Fire & wind prototype
+
+The [Fire & wind preview](https://seangyoung.github.io/dfw-pm25-dashboard/fire-wind/)
+opens on the **Fire & wind** tab. The Pages workflow publishes the stable
+dashboard at the root and the multi-pollutant and fire previews at their
+own addresses in the same deployment.
+
+The experimental tab compares hourly PM2.5 from a selected monitor with grouped
+NASA FIRMS VIIRS S-NPP detections and routine NOAA wind reports from DFW Airport.
+It uses historical data for 2023–2024 and loads a small independent snapshot
+only when the tab opens. The airport wind direction is a local surface
+observation. The upwind screen is a geometric comparison at detection time,
+and interpretations about smoke transport require further analysis.
+
+Rebuild the snapshot with the research project's FIRMS archive. Use a local
+directory for the downloaded NOAA annual files.
+
+```sh
+Rscript --vanilla scripts/prepare_fire_context.R \
+  /path/to/TX_FireHealth/raw/viirs /path/to/noaa-cache \
+  tceq_pm25_dashboard/fire_context.rds
+```
+
+The script records source metadata, file hashes and grouping parameters in the
+snapshot. To reproduce or extend the satellite inputs with Earth Engine, export
+the same FIRMS fields and retain the sensor, product version, UTC acquisition
+times, acquisition coverage, and QA rules. Review those rules before comparing
+results from different satellite products.
+
 The versioned deployment cache contains every DFW TCEQ monitoring location
 with at least one supported measurement—currently 62 physical sites—and 32
 public City of Dallas AQMesh locations. Each update discovers the TCEQ station

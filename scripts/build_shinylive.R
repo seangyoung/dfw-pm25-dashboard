@@ -319,9 +319,13 @@ copy_checked(
 )
 for (name in c(
   "utils.R", "tceq_pm25_dashboard.R", "dallas_aqmesh.R",
-    "pm25_regional.R", "tceq_pm25_dashboard_app.R"
+    "pm25_regional.R", "tceq_pm25_dashboard_app.R", "fire_wind.R", "fire_wind_app.R"
   )) {
   copy_checked(file.path(root, "R", name), file.path(stage, "R", name))
+}
+fire_context <- file.path(root, "tceq_pm25_dashboard", "fire_context.rds")
+if (file.exists(fire_context)) {
+  copy_checked(fire_context, file.path(stage, "fire_context.rds"))
 }
 copy_checked(
   file.path(root, "config", "config.yml"), file.path(stage, "config", "config.yml")
