@@ -57,6 +57,37 @@ assignments, causal source attribution, or regulatory determinations.
 
 ## Data and provenance
 
+### Local AQMesh portal exports
+
+In AQMeshData, select one location, choose **UTC**, **Scaled**, and **1 hour**,
+include PM2.5 in the sensor selection, then load the table and export it to Excel.
+From the dashboard repository, start a local session with that workbook:
+
+```sh
+AQMESH_PORTAL_XLSX=/path/to/export.xlsx Rscript --vanilla -e 'shiny::runApp("tceq_pm25_dashboard", host = "127.0.0.1")'
+```
+
+In **Site Overview**, choose **AQMesh portal** under **Monitoring network**.
+The pod is available in the regular overview, heatmap, trends, data quality,
+single-site PM2.5 events and data downloads. Set `AQMESH_PORTAL_COORDINATES` to
+the GPS latitude and longitude separated by a comma to add a local site marker.
+Regional maps use the public
+network caches. The importer uses `xml2` to read the hourly, single-location
+export. Keep the workbook outside the repository and restart with a fresh
+export to refresh the local readings.
+
+The Fire & wind preview includes an owner-approved AQMesh portal snapshot.
+To regenerate it from a new approved workbook, run:
+
+```sh
+Rscript --vanilla scripts/prepare_aqmesh_portal_snapshot.R /path/to/approved-export.xlsx \
+  tceq_pm25_dashboard/aqmesh_portal_snapshot.rds
+```
+
+The hosted app packages that snapshot when present. The snapshot contains UTC
+readings, quality information, and the source hash. Its source label omits the
+original workbook filename and account name.
+
 ### Fire & wind prototype
 
 The [Fire & wind preview](https://seangyoung.github.io/dfw-pm25-dashboard/fire-wind/)

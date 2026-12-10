@@ -122,6 +122,7 @@ tceq_dashboard_measurement_hourly <- function(
       hourly$composite_selection <- dplyr::case_when(
         !is.finite(hourly$display_value) ~ "missing",
         fold > 1L ~ "aqmesh_scaled_dst_fold_median",
+        source %in% "AQMesh portal" ~ "aqmesh_scaled_portal_export",
         TRUE ~ "aqmesh_scaled_latest_revision"
       )
     }
@@ -315,8 +316,8 @@ tceq_dashboard_event_table <- function(events) {
       `Lowest core median` = round(.data$min_core_daily_median_ug_m3, 1),
       `Lowest core IQR` = round(.data$min_core_daily_iqr_ug_m3, 1),
       `QA note` = dplyr::case_when(
-        .data$data_source == "Dallas AQMesh" ~
-          "Non-regulatory Dallas AQMesh screening data",
+        .data$data_source %in% c("Dallas AQMesh", "AQMesh portal") ~
+          "Non-regulatory AQMesh screening data",
         .data$parameter_fallback & .data$qa_fallback ~ "Includes 88502 parameter fallback and QA-fallback values",
         .data$parameter_fallback ~ "Includes 88502 parameter-fallback values",
         .data$qa_fallback ~ "Includes QA-fallback values",
@@ -329,7 +330,7 @@ tceq_dashboard_event_table <- function(events) {
 tceq_dashboard_raw_choices <- function(raw) {
   if (!nrow(raw)) return(character())
   if ("data_source" %in% names(raw) &&
-      any(raw$data_source == "Dallas AQMesh", na.rm = TRUE)) {
+      any(raw$data_source %in% c("Dallas AQMesh", "AQMesh portal"))) {
     choices <- raw |>
       dplyr::group_by(.data$raw_series_key, .data$pod_serial_number) |>
       dplyr::summarise(
@@ -390,7 +391,7 @@ tceq_dashboard_yearly_quality <- function(bundle) {
     x <- hourly[hourly$date >= year_start & hourly$date <= year_end, , drop = FALSE]
     is_aqmesh <- !is.null(bundle$metadata) &&
       "data_source" %in% names(bundle$metadata) &&
-      identical(as.character(bundle$metadata$data_source[1]), "Dallas AQMesh")
+      bundle$metadata$data_source[1] %in% c("Dallas AQMesh", "AQMesh portal")
     primary <- if (is_aqmesh) {
       sum(is.finite(x$composite_pm25_ug_m3), na.rm = TRUE)
     } else {
@@ -417,7 +418,7 @@ tceq_dashboard_yearly_quality <- function(bundle) {
 tceq_dashboard_server <- function(
     station_index, event_index, load_bundle, cache_manifest = list(),
     cache_stale = FALSE, load_regional = function(name) NULL,
-    regional_available = FALSE) {
+    regional_available = FALSE, portal_bundle = NULL) {
   if (!"data_source" %in% names(station_index)) {
     station_index$data_source <- "TCEQ"
     station_index$network_label <- "Texas Commission on Environmental Quality"
@@ -439,10 +440,12 @@ tceq_dashboard_server <- function(
   force(cache_stale)
   force(load_regional)
   force(regional_available)
+  site_station_index <- dplyr::bind_rows(station_index, portal_bundle$metadata)
+  site_event_index <- dplyr::bind_rows(event_index, portal_bundle$events)
 
   function(input, output, session) {
     rv <- shiny::reactiveValues(
-      site = tceq_dashboard_default_site(station_index),
+      site = tceq_dashboard_default_site(site_station_index),
       window_days = 30L,
       pending_date_range = NULL,
       regional_animation = NULL,
@@ -452,9 +455,9 @@ tceq_dashboard_server <- function(
     available_stations <- shiny::reactive({
       requested <- input$data_source
       stations <- if (is.null(requested) || identical(requested, "Combined")) {
-        station_index
+        site_station_index
       } else {
-        station_index[station_index$data_source == requested, , drop = FALSE]
+        site_station_index[site_station_index$data_source == requested, , drop = FALSE]
       }
       if (identical(input$dashboard_tabs, "events")) {
         stations <- tceq_dashboard_pm25_sites(stations)
@@ -463,9 +466,14 @@ tceq_dashboard_server <- function(
     })
     selected_site <- shiny::reactive(rv$site)
     site_record <- shiny::reactive({
-      station_index[station_index$aqs_site_id == selected_site(), , drop = FALSE]
+      site_station_index[site_station_index$aqs_site_id == selected_site(), , drop = FALSE]
     })
-    site_bundle <- shiny::reactive(load_bundle(selected_site()))
+    site_bundle <- shiny::reactive({
+      if (!is.null(portal_bundle) && selected_site() == portal_bundle$metadata$aqs_site_id) {
+        return(portal_bundle)
+      }
+      load_bundle(selected_site())
+    })
     supported_measurements <- shiny::reactive(
       tceq_dashboard_supported_measurements(site_bundle())
     )
@@ -701,7 +709,7 @@ tceq_dashboard_server <- function(
         dplyr::filter(.data$date >= dates[1], .data$date <= dates[2])
     })
     site_events <- shiny::reactive({
-      events <- event_index[event_index$aqs_site_id == selected_site(), , drop = FALSE]
+      events <- site_event_index[site_event_index$aqs_site_id == selected_site(), , drop = FALSE]
       requested <- input$event_type
       if (!is.null(requested) && requested != "all") {
         events <- events[events$event_type == requested, , drop = FALSE]
@@ -733,8 +741,12 @@ tceq_dashboard_server <- function(
     output$site_map <- leaflet::renderLeaflet({
       selected <- selected_site()
       locations <- available_stations()
+      locations <- locations[is.finite(locations$latitude) & is.finite(locations$longitude), ]
+      shiny::validate(shiny::need(nrow(locations) > 0L, "No verified map coordinates for this network."))
+      networks <- c("TCEQ" = "#16697A", "Dallas AQMesh" = "#7C3AED",
+        "AQMesh portal" = "#087766")
       network_colors <- ifelse(
-        locations$data_source == "TCEQ", "#16697A", "#7C3AED"
+        locations$data_source %in% names(networks), networks[locations$data_source], "#64676C"
       )
       marker_colors <- ifelse(
         locations$aqs_site_id == selected, "#D97706", network_colors
@@ -754,6 +766,7 @@ tceq_dashboard_server <- function(
         locations$first_date, locations$last_date
       )
       focus <- locations[locations$aqs_site_id == selected, , drop = FALSE]
+      if (!nrow(focus)) focus <- locations[1, , drop = FALSE]
       leaflet::leaflet(locations) |>
         leaflet::addTiles(
           urlTemplate = paste0(
@@ -782,8 +795,9 @@ tceq_dashboard_server <- function(
         ) |>
         leaflet::addLegend(
           position = "bottomright",
-          colors = c("#16697A", "#7C3AED", "#D97706"),
-          labels = c("TCEQ", "Dallas AQMesh", "Selected"), opacity = 0.9,
+          colors = c(unname(networks[names(networks) %in% locations$data_source]), "#D97706"),
+          labels = c(names(networks)[names(networks) %in% locations$data_source], "Selected"),
+          opacity = 0.9,
           title = "Monitoring network"
         ) |>
         leaflet::setView(focus$longitude[1], focus$latitude[1], zoom = 9)
@@ -802,7 +816,11 @@ tceq_dashboard_server <- function(
       shiny::tagList(
         shiny::div(class = "selected-site-name", x$site_name),
         shiny::div(class = "site-meta", paste(x$data_source, "·", identity)),
-        shiny::div(class = "site-meta", paste0(x$city, " · ", x$county, " County")),
+        shiny::div(class = "site-meta", if (x$data_source == "AQMesh portal") {
+          if (is.finite(x$latitude) && is.finite(x$longitude)) {
+            "Portal export · GPS location supplied"
+          } else "Portal export · coordinates available in the local dashboard"
+        } else paste0(x$city, " · ", x$county, " County")),
         shiny::div(
           class = "site-meta",
           paste(x$first_date, "to", x$last_date, "·", x$time_label)
@@ -1170,8 +1188,8 @@ tceq_dashboard_server <- function(
         },
         if (event$qa_fallback) shiny::span(
           class = "qa-warning",
-          if (site_record()$data_source == "Dallas AQMesh") {
-            "Dallas AQMesh values are non-regulatory screening measurements"
+          if (site_record()$data_source %in% c("Dallas AQMesh", "AQMesh portal")) {
+            "AQMesh values are non-regulatory screening measurements"
           } else "Includes QA-fallback values"
         )
       )
@@ -1439,6 +1457,13 @@ tceq_dashboard_server <- function(
       character_flags <- sum(!is.na(raw$value_flag) & raw$value_flag != "NEG")
       fallback <- sum(hourly$qa_fallback & finite)
       parameter_fallback <- sum(hourly$parameter_fallback & finite)
+      if (site_record()$data_source == "AQMesh portal") {
+        return(shiny::div(class = "quality-summary",
+          shiny::span(shiny::strong(sum(finite)), " usable PM2.5 hours"),
+          shiny::span(shiny::strong(nrow(raw)), " reported hours"),
+          shiny::span(shiny::strong(negative + character_flags), " flagged PM2.5 records")
+        ))
+      }
       if (site_record()$data_source == "Dallas AQMesh") {
         revisions <- if ("revision_count" %in% names(raw)) {
           sum(pmax(raw$revision_count - 1L, 0L), na.rm = TRUE)
@@ -1499,7 +1524,12 @@ tceq_dashboard_server <- function(
     })
 
     output$source_method_note <- shiny::renderUI({
-      if (site_record()$data_source == "Dallas AQMesh") {
+      if (site_record()$data_source == "AQMesh portal") {
+        shiny::p(class = "method-note", paste(
+          "AQMeshData portal export. UTC intervals are displayed in Central time.",
+          "The dashboard screens scaled readings using available sensor states and numeric bounds."
+        ))
+      } else if (site_record()$data_source == "Dallas AQMesh") {
         shiny::p(
           class = "method-note",
           paste(

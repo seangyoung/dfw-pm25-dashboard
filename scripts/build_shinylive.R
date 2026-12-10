@@ -290,6 +290,18 @@ if (sync_cache) {
 }
 
 stations <- validate_cache(source_cache)
+portal_snapshot <- file.path(root, "tceq_pm25_dashboard", "aqmesh_portal_snapshot.rds")
+if (file.exists(portal_snapshot)) {
+  portal <- readRDS(portal_snapshot)
+  stopifnot(
+    nrow(portal$metadata) == 1L,
+    !portal$metadata$aqs_site_id %in% stations$aqs_site_id,
+    identical(portal$metadata$data_source, "AQMesh portal"),
+    all(is.na(portal$metadata[c("latitude", "longitude")])),
+    identical(portal$provenance$workbook, "AQMeshData scaled hourly UTC export"),
+    all(portal$raw_hourly$source_file == portal$provenance$workbook)
+  )
+}
 if (cache_only) {
   message("Deployment cache validated: ", source_cache)
   return(invisible(source_cache))
@@ -326,6 +338,9 @@ for (name in c(
 fire_context <- file.path(root, "tceq_pm25_dashboard", "fire_context.rds")
 if (file.exists(fire_context)) {
   copy_checked(fire_context, file.path(stage, "fire_context.rds"))
+}
+if (file.exists(portal_snapshot)) {
+  copy_checked(portal_snapshot, file.path(stage, basename(portal_snapshot)))
 }
 copy_checked(
   file.path(root, "config", "config.yml"), file.path(stage, "config", "config.yml")

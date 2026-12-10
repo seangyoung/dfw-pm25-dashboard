@@ -49,6 +49,29 @@ source(file.path(root, "R", "pm25_regional.R"))
 source(file.path(root, "R", "tceq_pm25_dashboard_app.R"))
 source(file.path(root, "R", "fire_wind.R"))
 source(file.path(root, "R", "fire_wind_app.R"))
+portal_export_path <- Sys.getenv("AQMESH_PORTAL_XLSX")
+portal_bundle <- NULL
+if (nzchar(portal_export_path)) {
+  source(file.path(root, "R", "aqmesh_portal.R"))
+  portal_bundle <- aqmesh_portal_bundle(portal_export_path)
+  portal_coordinates <- Sys.getenv("AQMESH_PORTAL_COORDINATES")
+  if (nzchar(portal_coordinates)) {
+    coordinates <- suppressWarnings(as.numeric(strsplit(portal_coordinates, ",", fixed = TRUE)[[1]]))
+    if (length(coordinates) != 2L || any(!is.finite(coordinates)) ||
+        abs(coordinates[1]) > 90 || abs(coordinates[2]) > 180) {
+      stop("AQMESH_PORTAL_COORDINATES must be latitude,longitude in decimal degrees.")
+    }
+    portal_bundle$metadata$latitude <- coordinates[1]
+    portal_bundle$metadata$longitude <- coordinates[2]
+  }
+} else {
+  for (candidate in file.path(unique(c(app_dir, root)), "aqmesh_portal_snapshot.rds")) {
+    if (file.exists(candidate)) {
+      portal_bundle <- readRDS(candidate)
+      break
+    }
+  }
+}
 require_packages(c(
   "bslib", "dplyr", "DT", "ggplot2", "htmltools", "jsonlite", "leaflet",
   "plotly", "purrr", "readr", "scales", "shiny", "tibble", "tidyr",
@@ -161,15 +184,19 @@ load_regional <- function(name) {
   get(name, envir = regional_objects, inherits = FALSE)
 }
 
+site_station_index <- dplyr::bind_rows(station_index, portal_bundle$metadata)
 site_choices <- stats::setNames(
-  station_index$aqs_site_id,
+  site_station_index$aqs_site_id,
   paste0(
-    station_index$site_name, " · ", station_index$data_source,
-    ifelse(station_index$active, "", " · historical")
+    site_station_index$site_name, " · ", site_station_index$data_source,
+    ifelse(site_station_index$active, "", " · historical")
   )
 )
-default_site <- tceq_dashboard_default_site(station_index)
-default_bundle <- load_bundle(default_site)
+default_site <- tceq_dashboard_default_site(site_station_index)
+default_bundle <- if (!is.null(portal_bundle) &&
+    default_site == portal_bundle$metadata$aqs_site_id) {
+  portal_bundle
+} else load_bundle(default_site)
 default_dates <- tceq_dashboard_default_dates(default_bundle)
 anchor_events <- event_index[event_index$event_type == "multi_day", , drop = FALSE]
 anchor_events$event_key <- pm25_event_key(
@@ -404,7 +431,8 @@ ui <- bslib::page_sidebar(
         "data_source", "Monitoring network",
         choices = c(
           "Combined" = "Combined", "TCEQ" = "TCEQ",
-          "Dallas AQMesh" = "Dallas AQMesh"
+          "Dallas AQMesh" = "Dallas AQMesh",
+          if (!is.null(portal_bundle)) "AQMesh portal"
         ), selected = "Combined"
       ),
       shiny::selectInput(
@@ -640,7 +668,8 @@ ui <- bslib::page_sidebar(
   ),
   bslib::navset_card_tab(
     id = "dashboard_tabs",
-    selected = if (fire_context_available) "fire_wind" else "site_overview",
+    selected = if (nzchar(portal_export_path)) "site_overview" else
+      if (fire_context_available) "fire_wind" else "site_overview",
     bslib::nav_panel(
       "Site Overview", value = "site_overview",
       bslib::navset_card_tab(
@@ -916,7 +945,8 @@ dashboard_server <- tceq_dashboard_server(
   cache_manifest = cache_manifest,
   cache_stale = cache_stale,
   load_regional = load_regional,
-  regional_available = regional_available
+  regional_available = regional_available,
+  portal_bundle = portal_bundle
 )
 
 server <- function(input, output, session) {
