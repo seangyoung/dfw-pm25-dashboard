@@ -451,6 +451,39 @@ insufficient_surface <- pm25_interpolate_surface(
   c(t1 = 10, t2 = 20), regional_spatial_fixture, view = "TCEQ"
 )
 stopifnot(!insufficient_surface$supported, is.na(insufficient_surface$value))
+portal_point_fixture <- list(
+  point = list(crs = 3083L, x = 0, y = 2000),
+  station = tibble::tibble(aqs_site_id = "portal", data_source = "Dallas AQMesh"),
+  timestamp_utc = as.POSIXct(c("2024-11-03 06:00:00", "2024-11-03 07:00:00"), tz = "UTC"),
+  hourly_pm25 = c(40, 50)
+)
+portal_window <- as.Date(rep("2024-11-03", 2))
+portal_spatial <- pm25_add_portal_spatial_point(
+  c(regional_spatial_fixture, list(analysis_crs = 3083L)), portal_point_fixture
+)
+portal_only_hourly <- pm25_add_portal_hourly(NULL, portal_point_fixture, portal_window)
+portal_joined_hourly <- pm25_add_portal_hourly(
+  list(
+    timestamp_utc = portal_point_fixture$timestamp_utc[2],
+    values = matrix(c(20, 30), nrow = 1),
+    site_ids = c("q1", "q2"), data_source = rep("Dallas AQMesh", 2)
+  ),
+  portal_point_fixture, portal_window
+)
+portal_only_surface <- pm25_interpolate_surface(c(portal = 40), portal_spatial)
+portal_combined_surface <- pm25_interpolate_surface(
+  portal_joined_hourly$values[2, ], portal_spatial
+)
+stopifnot(
+  identical(portal_only_hourly$timestamp_utc, portal_point_fixture$timestamp_utc),
+  identical(as.numeric(portal_only_hourly$values[, "portal"]), c(40, 50)),
+  all(is.na(portal_joined_hourly$values[1, c("q1", "q2")])),
+  portal_joined_hourly$values[2, "q1"] == 20,
+  portal_only_surface$valid_aqmesh == 1L, !portal_only_surface$supported,
+  portal_combined_surface$valid_aqmesh == 3L, portal_combined_surface$supported,
+  portal_combined_surface$contribution == "AQMesh only",
+  portal_combined_surface$value > 25
+)
 modeled_reach_test <- pm25_surface_modeled_reach(
   list(value = c(25, 30, 24), supported = rep(TRUE, 3)),
   list(value = c(15, 16, 20), supported = rep(TRUE, 3)),

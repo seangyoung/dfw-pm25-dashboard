@@ -136,3 +136,18 @@ aqmesh_portal_bundle <- function(path, source_label = basename(path)) {
     raw_hourly = raw, provenance = list(source = "AQMeshData portal export",
       workbook = source_label, sha256 = sha256_file(path)))
 }
+
+aqmesh_portal_set_location <- function(bundle, coordinates, analysis_crs = 3083L) {
+  coordinates <- suppressWarnings(as.numeric(strsplit(coordinates, ",", fixed = TRUE)[[1]]))
+  if (length(coordinates) != 2L || any(!is.finite(coordinates)) ||
+      abs(coordinates[1]) > 90 || abs(coordinates[2]) > 180) {
+    stop("AQMesh coordinates must be latitude,longitude in decimal degrees.")
+  }
+  require_packages("sf")
+  bundle$metadata$latitude <- coordinates[1]
+  bundle$metadata$longitude <- coordinates[2]
+  point <- sf::st_as_sf(bundle$metadata, coords = c("longitude", "latitude"), crs = 4326)
+  xy <- sf::st_coordinates(sf::st_transform(point, analysis_crs))
+  bundle$spatial_point <- list(crs = analysis_crs, x = xy[1, "X"], y = xy[1, "Y"])
+  bundle
+}

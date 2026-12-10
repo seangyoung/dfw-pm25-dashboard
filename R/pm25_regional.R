@@ -27,6 +27,67 @@ pm25_haversine_km <- function(lon1, lat1, lon2, lat2) {
   6371.0088 * 2 * atan2(sqrt(a), sqrt(pmax(0, 1 - a)))
 }
 
+# Keep the portal source label in the site views while using one AQMesh
+# stratum for regional participation and interpolation.
+pm25_portal_regional_inputs <- function(bundle) {
+  if (is.null(bundle$spatial_point)) return(NULL)
+  station <- bundle$metadata
+  station$source_label <- station$data_source
+  station$data_source <- "Dallas AQMesh"
+  events <- dplyr::mutate(bundle$events, data_source = "Dallas AQMesh")
+  daily <- dplyr::mutate(bundle$daily, data_source = "Dallas AQMesh")
+  list(
+    station = station,
+    events = events,
+    daily = pm25_build_regional_daily(daily, events, station),
+    measurement_daily = pm25_build_regional_measurement_daily(bundle$hourly, station),
+    timestamp_utc = bundle$raw_hourly$datetime_utc,
+    hourly_pm25 = bundle$raw_hourly$pm25_ug_m3,
+    point = bundle$spatial_point
+  )
+}
+
+pm25_add_portal_spatial_point <- function(spatial, portal) {
+  if (is.null(portal)) return(spatial)
+  point <- portal$point
+  site_id <- portal$station$aqs_site_id
+  if (point$crs != spatial$analysis_crs || site_id %in% spatial$station_ids) {
+    stop("The AQMesh portal point must have the regional grid CRS and a unique site ID.")
+  }
+  grid <- spatial$grid
+  distance <- as.integer(round(sqrt((grid$x - point$x)^2 + (grid$y - point$y)^2)))
+  spatial$station_ids <- c(spatial$station_ids, site_id)
+  spatial$station_network <- c(spatial$station_network, portal$station$data_source)
+  spatial$station_x <- c(spatial$station_x, point$x)
+  spatial$station_y <- c(spatial$station_y, point$y)
+  spatial$distances_m <- cbind(spatial$distances_m, distance)
+  spatial
+}
+
+pm25_add_portal_hourly <- function(hourly, portal, dates) {
+  if (is.null(portal)) return(hourly)
+  local_dates <- as.Date(portal$timestamp_utc, tz = "America/Chicago")
+  keep <- which(local_dates >= dates[1] & local_dates <= dates[2])
+  if (!length(keep)) return(hourly)
+  base_time <- as.numeric(hourly$timestamp_utc)
+  portal_time <- as.numeric(portal$timestamp_utc[keep])
+  time <- sort(union(base_time, portal_time))
+  base_values <- if (is.null(hourly)) matrix(nrow = length(time), ncol = 0L) else
+    hourly$values[match(time, base_time), , drop = FALSE]
+  values <- cbind(
+    base_values,
+    portal$hourly_pm25[keep][match(time, portal_time)]
+  )
+  site_ids <- c(hourly$site_ids, portal$station$aqs_site_id)
+  colnames(values) <- site_ids
+  list(
+    timestamp_utc = as.POSIXct(time, origin = "1970-01-01", tz = "UTC"),
+    site_ids = site_ids,
+    data_source = c(hourly$data_source, portal$station$data_source),
+    values = values
+  )
+}
+
 pm25_build_regional_daily <- function(daily_index, event_index, station_index) {
   require_packages(c("dplyr", "tibble"))
   station_fields <- station_index |>
@@ -188,7 +249,7 @@ pm25_daily_reach <- function(regional_daily, minimum_network_sites = 3L) {
     dplyr::arrange(.data$date)
 }
 
-pm25_build_regional_event_links <- function(event_index, station_index) {
+pm25_build_regional_event_links <- function(event_index, station_index, focal_site = NULL) {
   require_packages(c("dplyr", "tibble"))
   events <- event_index |>
     dplyr::filter(.data$event_type == "multi_day") |>
@@ -204,10 +265,16 @@ pm25_build_regional_event_links <- function(event_index, station_index) {
   if (nrow(events) < 2L) return(tibble::tibble())
 
   core <- lapply(events$core_dates, pm25_split_dates)
+  first <- seq_len(nrow(events) - 1L)
+  focal <- which(events$aqs_site_id %in% focal_site)
+  if (!is.null(focal_site) && !length(focal)) return(tibble::tibble())
   rows <- list()
   counter <- 0L
-  for (i in seq_len(nrow(events) - 1L)) {
-    for (j in seq.int(i + 1L, nrow(events))) {
+  for (i in first) {
+    others <- if (is.null(focal_site) || i %in% focal) {
+      seq.int(i + 1L, nrow(events))
+    } else focal[focal > i]
+    for (j in others) {
       if (events$aqs_site_id[i] == events$aqs_site_id[j]) next
       overlap_start <- max(as.Date(events$start_date[i]), as.Date(events$start_date[j]))
       overlap_end <- min(as.Date(events$end_date[i]), as.Date(events$end_date[j]))

@@ -297,10 +297,18 @@ if (file.exists(portal_snapshot)) {
     nrow(portal$metadata) == 1L,
     !portal$metadata$aqs_site_id %in% stations$aqs_site_id,
     identical(portal$metadata$data_source, "AQMesh portal"),
-    all(is.na(portal$metadata[c("latitude", "longitude")])),
     identical(portal$provenance$workbook, "AQMeshData scaled hourly UTC export"),
     all(portal$raw_hourly$source_file == portal$provenance$workbook)
   )
+  if (!is.null(portal$spatial_point)) {
+    spatial <- readRDS(file.path(source_cache, "spatial_support.rds"))
+    stopifnot(
+      is.finite(portal$metadata$latitude), abs(portal$metadata$latitude) <= 90,
+      is.finite(portal$metadata$longitude), abs(portal$metadata$longitude) <= 180,
+      portal$spatial_point$crs == spatial$analysis_crs,
+      is.finite(portal$spatial_point$x), is.finite(portal$spatial_point$y)
+    )
+  } else stopifnot(all(is.na(portal$metadata[c("latitude", "longitude")])))
 }
 if (cache_only) {
   message("Deployment cache validated: ", source_cache)

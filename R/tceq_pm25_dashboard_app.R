@@ -418,7 +418,8 @@ tceq_dashboard_yearly_quality <- function(bundle) {
 tceq_dashboard_server <- function(
     station_index, event_index, load_bundle, cache_manifest = list(),
     cache_stale = FALSE, load_regional = function(name) NULL,
-    regional_available = FALSE, portal_bundle = NULL) {
+    regional_available = FALSE, portal_bundle = NULL,
+    regional_portal = pm25_portal_regional_inputs(portal_bundle)) {
   if (!"data_source" %in% names(station_index)) {
     station_index$data_source <- "TCEQ"
     station_index$network_label <- "Texas Commission on Environmental Quality"
@@ -442,6 +443,16 @@ tceq_dashboard_server <- function(
   force(regional_available)
   site_station_index <- dplyr::bind_rows(station_index, portal_bundle$metadata)
   site_event_index <- dplyr::bind_rows(event_index, portal_bundle$events)
+  regional_stations <- dplyr::bind_rows(station_index, regional_portal$station)
+  regional_stations$source_label <- if (is.null(regional_portal)) {
+    regional_stations$data_source
+  } else dplyr::coalesce(
+    regional_stations$source_label, regional_stations$data_source
+  )
+  regional_events <- dplyr::bind_rows(event_index, regional_portal$events) |>
+    dplyr::filter(.data$event_type == "multi_day") |>
+    dplyr::mutate(event_key = pm25_event_key(.data$aqs_site_id, .data$event_id))
+  regional_portal_links <- NULL
 
   function(input, output, session) {
     rv <- shiny::reactiveValues(
@@ -819,7 +830,7 @@ tceq_dashboard_server <- function(
         shiny::div(class = "site-meta", if (x$data_source == "AQMesh portal") {
           if (is.finite(x$latitude) && is.finite(x$longitude)) {
             "Portal export · GPS location supplied"
-          } else "Portal export · coordinates available in the local dashboard"
+          } else "Portal export · GPS coordinates unavailable"
         } else paste0(x$city, " · ", x$county, " County")),
         shiny::div(
           class = "site-meta",
@@ -1550,11 +1561,6 @@ tceq_dashboard_server <- function(
       }
     })
 
-    regional_events <- event_index[event_index$event_type == "multi_day", , drop = FALSE]
-    regional_events$event_key <- pm25_event_key(
-      regional_events$aqs_site_id, regional_events$event_id
-    )
-
     regional_anchor <- shiny::reactive({
       shiny::req(nrow(regional_events) > 0L)
       key <- input$regional_anchor
@@ -1570,7 +1576,7 @@ tceq_dashboard_server <- function(
       if (as.integer(end - start) + 1L > 90L) end <- start + 89L
       shiny::updateDateRangeInput(
         session, "regional_dates", start = start, end = end,
-        min = min(station_index$first_date), max = max(station_index$last_date)
+        min = min(regional_stations$first_date), max = max(regional_stations$last_date)
       )
     }
 
@@ -1624,7 +1630,7 @@ tceq_dashboard_server <- function(
         isTRUE(regional_available),
         "Regional caches are unavailable. Run scripts/08i_update_dfw_pm25_dashboard.R."
       ))
-      load_regional("daily")
+      dplyr::bind_rows(load_regional("daily"), regional_portal$daily)
     })
     regional_reach <- shiny::reactive({
       shiny::validate(shiny::need(isTRUE(regional_available), "Regional cache unavailable."))
@@ -1632,7 +1638,15 @@ tceq_dashboard_server <- function(
     })
     regional_links <- shiny::reactive({
       shiny::validate(shiny::need(isTRUE(regional_available), "Regional cache unavailable."))
-      load_regional("links")
+      links <- load_regional("links")
+      if (!any(regional_portal$events$event_type %in% "multi_day")) return(links)
+      if (is.null(regional_portal_links)) {
+        regional_portal_links <<- pm25_build_regional_event_links(
+          regional_events, regional_stations,
+          focal_site = regional_portal$station$aqs_site_id
+        )
+      }
+      dplyr::bind_rows(links, regional_portal_links)
     })
 
     regional_event_filter_data <- shiny::reactive({
@@ -1650,7 +1664,7 @@ tceq_dashboard_server <- function(
         )
       regional_events |>
         dplyr::left_join(
-          station_index |>
+          regional_stations |>
             dplyr::select("aqs_site_id", "site_name") |>
             dplyr::distinct(),
           by = "aqs_site_id"
@@ -1724,7 +1738,7 @@ tceq_dashboard_server <- function(
     })
     regional_spatial <- shiny::reactive({
       shiny::validate(shiny::need(isTRUE(regional_available), "Regional cache unavailable."))
-      load_regional("spatial")
+      pm25_add_portal_spatial_point(load_regional("spatial"), regional_portal)
     })
     regional_validation <- shiny::reactive({
       shiny::validate(shiny::need(isTRUE(regional_available), "Regional cache unavailable."))
@@ -1738,8 +1752,17 @@ tceq_dashboard_server <- function(
     })
     regional_window_reach <- shiny::reactive({
       dates <- regional_dates()
-      regional_reach() |>
-        dplyr::filter(.data$date >= dates[1], .data$date <= dates[2])
+      portal_dates <- intersect(regional_portal$daily$date, seq(dates[1], dates[2], by = "day"))
+      reach <- regional_reach() |>
+        dplyr::filter(
+          .data$date >= dates[1], .data$date <= dates[2], !.data$date %in% portal_dates
+        )
+      if (!length(portal_dates)) return(reach)
+      added <- regional_window_daily() |>
+        dplyr::filter(.data$date %in% portal_dates) |>
+        pm25_daily_reach()
+      dplyr::bind_rows(reach, added) |>
+        dplyr::arrange(.data$date)
     })
     regional_anchor_links <- shiny::reactive({
       links <- regional_links()
@@ -1759,7 +1782,7 @@ tceq_dashboard_server <- function(
           TRUE ~ "Missing"
         ))
       grid <- tidyr::crossing(
-        aqs_site_id = station_index$aqs_site_id,
+        aqs_site_id = regional_stations$aqs_site_id,
         date = seq(dates[1], dates[2], by = "day")
       ) |>
         dplyr::left_join(
@@ -1773,7 +1796,7 @@ tceq_dashboard_server <- function(
           by = c("aqs_site_id", "date")
         ) |>
         dplyr::left_join(
-          station_index |>
+          regional_stations |>
             dplyr::select(
               "aqs_site_id", "site_name", "data_source"
             ),
@@ -1810,7 +1833,7 @@ tceq_dashboard_server <- function(
             dplyr::coalesce(as.character(.data$valid_hours), "0")
           )
         )
-      site_levels <- station_index |>
+      site_levels <- regional_stations |>
         dplyr::semi_join(
           grid |>
             dplyr::group_by(.data$aqs_site_id) |>
@@ -2024,13 +2047,13 @@ tceq_dashboard_server <- function(
       years <- intersect(years, index$years$year)
       shards <- lapply(years, function(year) load_regional(paste0("hourly_", year)))
       shards <- Filter(Negate(is.null), shards)
-      if (!length(shards)) return(NULL)
-      list(
+      hourly <- if (length(shards)) list(
         timestamp_utc = do.call(c, lapply(shards, `[[`, "timestamp_utc")),
         site_ids = index$site_ids,
         data_source = index$data_source,
         values = do.call(rbind, lapply(shards, `[[`, "values"))
       )
+      pm25_add_portal_hourly(hourly, regional_portal, dates)
     })
 
     regional_frame_sequence <- shiny::reactive({
@@ -2191,7 +2214,7 @@ tceq_dashboard_server <- function(
 
     regional_map_base <- function(network = NULL, pm25_only = FALSE) {
       spatial <- regional_spatial()
-      locations <- station_index
+      locations <- regional_stations
       if (isTRUE(pm25_only)) {
         locations <- tceq_dashboard_pm25_sites(locations)
       }
@@ -2226,7 +2249,7 @@ tceq_dashboard_server <- function(
             locations$data_source == "TCEQ", "#0F766E", "#7C3AED"
           ),
           fillOpacity = 0.9, weight = 2, group = "measurements",
-          label = ~paste(site_name, "·", data_source)
+          label = ~paste(site_name, "·", source_label)
         ) |>
         leaflet::fitBounds(
           spatial$bounds[["west"]], spatial$bounds[["south"]],
@@ -2329,7 +2352,7 @@ tceq_dashboard_server <- function(
     }
 
     update_regional_markers <- function(map_id, values, network = NULL) {
-      locations <- tceq_dashboard_pm25_sites(station_index)
+      locations <- tceq_dashboard_pm25_sites(regional_stations)
       if (!is.null(network)) {
         locations <- locations[locations$data_source == network, , drop = FALSE]
       }
@@ -2337,7 +2360,7 @@ tceq_dashboard_server <- function(
       label <- sprintf(
         "%s · %s<br>PM2.5: %s",
         htmltools::htmlEscape(locations$site_name),
-        htmltools::htmlEscape(locations$data_source),
+        htmltools::htmlEscape(locations$source_label),
         ifelse(
           is.finite(locations$value),
           sprintf("%.1f µg/m³", locations$value), "missing"
@@ -2486,11 +2509,18 @@ tceq_dashboard_server <- function(
         shiny::span(paste0(
           "Supported grid cells: ", format(sum(surface$supported), big.mark = ",")
         )),
+        if (!any(surface$supported)) shiny::span(
+          "No supported surface for this frame. Each network needs at least three nearby, non-collinear sensors with data."
+        ),
         if (is.finite(modeled)) shiny::span(sprintf(
           "Modeled supported area meeting all three MDPE daily thresholds: %.1f%%",
           modeled
         )),
-        shiny::span(class = "validation-note", validation_text)
+        shiny::span(
+          class = "validation-note",
+          if (is.null(regional_portal)) validation_text else
+            paste("Validation of baseline network caches:", validation_text)
+        )
       )
     })
 
@@ -2512,7 +2542,7 @@ tceq_dashboard_server <- function(
         isTRUE(regional_available),
         "Regional measurement cache unavailable. Run the one-command updater."
       ))
-      load_regional("measurement_daily")
+      dplyr::bind_rows(load_regional("measurement_daily"), regional_portal$measurement_daily)
     })
 
     spatial_measurement_info <- shiny::reactive({
@@ -2804,7 +2834,7 @@ tceq_dashboard_server <- function(
     }
 
     update_spatial_markers <- function(map_id, values, network = NULL) {
-      locations <- station_index
+      locations <- regional_stations
       if (!is.null(network)) {
         locations <- locations[locations$data_source == network, , drop = FALSE]
       }
@@ -2813,7 +2843,7 @@ tceq_dashboard_server <- function(
       label <- sprintf(
         "%s · %s<br>%s: %s",
         htmltools::htmlEscape(locations$site_name),
-        htmltools::htmlEscape(locations$data_source), info$short_label[[1]],
+        htmltools::htmlEscape(locations$source_label), info$short_label[[1]],
         ifelse(
           is.finite(locations$value),
           paste0(sprintf("%.1f", locations$value), " ", info$unit[[1]]), "missing"
@@ -2915,6 +2945,9 @@ tceq_dashboard_server <- function(
         shiny::span(paste0(
           "Supported grid cells: ", format(sum(surface$supported), big.mark = ",")
         )),
+        if (!any(surface$supported)) shiny::span(
+          "No supported surface for this frame. Each network needs at least three nearby, non-collinear sensors with data."
+        ),
         shiny::span(
           class = "validation-note",
           "Daily station values require at least 18 valid hourly observations."

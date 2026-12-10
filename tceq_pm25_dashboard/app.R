@@ -56,13 +56,7 @@ if (nzchar(portal_export_path)) {
   portal_bundle <- aqmesh_portal_bundle(portal_export_path)
   portal_coordinates <- Sys.getenv("AQMESH_PORTAL_COORDINATES")
   if (nzchar(portal_coordinates)) {
-    coordinates <- suppressWarnings(as.numeric(strsplit(portal_coordinates, ",", fixed = TRUE)[[1]]))
-    if (length(coordinates) != 2L || any(!is.finite(coordinates)) ||
-        abs(coordinates[1]) > 90 || abs(coordinates[2]) > 180) {
-      stop("AQMESH_PORTAL_COORDINATES must be latitude,longitude in decimal degrees.")
-    }
-    portal_bundle$metadata$latitude <- coordinates[1]
-    portal_bundle$metadata$longitude <- coordinates[2]
+    portal_bundle <- aqmesh_portal_set_location(portal_bundle, portal_coordinates)
   }
 } else {
   for (candidate in file.path(unique(c(app_dir, root)), "aqmesh_portal_snapshot.rds")) {
@@ -185,6 +179,8 @@ load_regional <- function(name) {
 }
 
 site_station_index <- dplyr::bind_rows(station_index, portal_bundle$metadata)
+regional_portal <- pm25_portal_regional_inputs(portal_bundle)
+regional_stations <- dplyr::bind_rows(station_index, regional_portal$station)
 site_choices <- stats::setNames(
   site_station_index$aqs_site_id,
   paste0(
@@ -198,12 +194,13 @@ default_bundle <- if (!is.null(portal_bundle) &&
   portal_bundle
 } else load_bundle(default_site)
 default_dates <- tceq_dashboard_default_dates(default_bundle)
-anchor_events <- event_index[event_index$event_type == "multi_day", , drop = FALSE]
+anchor_events <- dplyr::bind_rows(event_index, regional_portal$events) |>
+  dplyr::filter(.data$event_type == "multi_day")
 anchor_events$event_key <- pm25_event_key(
   anchor_events$aqs_site_id, anchor_events$event_id
 )
-anchor_names <- station_index$site_name[
-  match(anchor_events$aqs_site_id, station_index$aqs_site_id)
+anchor_names <- regional_stations$site_name[
+  match(anchor_events$aqs_site_id, regional_stations$aqs_site_id)
 ]
 anchor_choices <- stats::setNames(
   anchor_events$event_key,
@@ -538,7 +535,7 @@ ui <- bslib::page_sidebar(
       shiny::dateRangeInput(
         "regional_dates", "Regional date window",
         start = default_dates[1], end = default_dates[2],
-        min = min(station_index$first_date), max = max(station_index$last_date),
+        min = min(regional_stations$first_date), max = max(regional_stations$last_date),
         format = "yyyy-mm-dd", separator = " to "
       ),
       shiny::conditionalPanel(
@@ -635,7 +632,7 @@ ui <- bslib::page_sidebar(
       shiny::dateRangeInput(
         "spatial_dates", "Date window",
         start = default_dates[1], end = default_dates[2],
-        min = min(station_index$first_date), max = max(station_index$last_date),
+        min = min(regional_stations$first_date), max = max(regional_stations$last_date),
         format = "yyyy-mm-dd", separator = " to "
       ),
       shiny::uiOutput("spatial_frame_control"),
@@ -946,7 +943,8 @@ dashboard_server <- tceq_dashboard_server(
   cache_stale = cache_stale,
   load_regional = load_regional,
   regional_available = regional_available,
-  portal_bundle = portal_bundle
+  portal_bundle = portal_bundle,
+  regional_portal = regional_portal
 )
 
 server <- function(input, output, session) {

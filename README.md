@@ -70,9 +70,9 @@ AQMESH_PORTAL_XLSX=/path/to/export.xlsx Rscript --vanilla -e 'shiny::runApp("tce
 In **Site Overview**, choose **AQMesh portal** under **Monitoring network**.
 The pod is available in the regular overview, heatmap, trends, data quality,
 single-site PM2.5 events and data downloads. Set `AQMESH_PORTAL_COORDINATES` to
-the GPS latitude and longitude separated by a comma to add a local site marker.
-Regional maps use the public
-network caches. The importer uses `xml2` to read the hourly, single-location
+the GPS latitude and longitude separated by a comma to add the site to regional
+views in a local session. This local preparation step uses `sf`. The importer
+uses `xml2` to read the hourly, single-location
 export. Keep the workbook outside the repository and restart with a fresh
 export to refresh the local readings.
 
@@ -81,12 +81,18 @@ To regenerate it from a new approved workbook, run:
 
 ```sh
 Rscript --vanilla scripts/prepare_aqmesh_portal_snapshot.R /path/to/approved-export.xlsx \
-  tceq_pm25_dashboard/aqmesh_portal_snapshot.rds
+  tceq_pm25_dashboard/aqmesh_portal_snapshot.rds 'APPROVED_LATITUDE,APPROVED_LONGITUDE'
 ```
 
 The hosted app packages that snapshot when present. The snapshot contains UTC
 readings, quality information, and the source hash. Its source label omits the
-original workbook filename and account name.
+original workbook filename and account name. The optional approved GPS position
+adds the pod to the AQMesh network in regional event alignment, participation,
+and Combined and AQMesh surfaces. Hourly PM2.5 frames match in UTC. Daily
+frames retain the existing coverage rules, and a network needs at least three
+non-collinear sensors for a supported surface. The app loads the snapshot
+alongside the public network caches, so refreshing those caches preserves the
+pod. Refresh the portal snapshot separately using a new approved export.
 
 ### Fire & wind prototype
 
