@@ -102,6 +102,7 @@ site_summaries <- list()
 daily_indexes <- list()
 event_indexes <- list()
 regional_hourly_rows <- list()
+regional_measurement_daily_rows <- list()
 
 message("Normalizing ", nrow(tceq_stations), " TCEQ site bundles...")
 for (site_id in tceq_stations$aqs_site_id) {
@@ -133,7 +134,7 @@ for (site_id in tceq_stations$aqs_site_id) {
         TRUE ~ "not_reported"
       )
     )
-  bundle$schema_version <- 4L
+  bundle$schema_version <- 8L
   output_path <- file.path(cache_dir, "sites", tceq_site_cache_filename(site_id))
   atomic_save_rds(bundle, output_path)
   row <- tceq_stations[tceq_stations$aqs_site_id == site_id, , drop = FALSE]
@@ -152,7 +153,12 @@ for (site_id in tceq_stations$aqs_site_id) {
     )
   daily_indexes[[site_id]] <- bundle$daily
   event_indexes[[site_id]] <- bundle$events
+  regional_measurement_daily_rows[[site_id]] <-
+    pm25_build_regional_measurement_daily(
+      bundle$hourly, bundle$metadata[1, , drop = FALSE]
+    )
   regional_hourly_rows[[site_id]] <- bundle$hourly |>
+    dplyr::filter(!is.na(.data$total_records), .data$total_records > 0L) |>
     dplyr::select(
       "aqs_site_id", "datetime_utc", "composite_pm25_ug_m3"
     )
@@ -188,6 +194,14 @@ for (site_id in field_ids) {
     dplyr::select(dplyr::all_of(c(
       "datetime_lstd", "datetime_utc", "pm25_raw", "pm25_scaled_raw",
       "pm25_prescale_raw", "pm25_ug_m3", "value_flag", "reading_status",
+      "pm10_raw", "pm10_ug_m3", "pm10_flag",
+      "no2_raw", "no2_ppb", "no2_flag", "no2_units", "no2_state",
+      "o3_raw", "o3_ppb", "o3_flag", "o3_units",
+      "so2_raw", "so2_ppb", "so2_flag", "so2_units",
+      "co_raw", "co_ppm_raw", "co_ppm", "co_source_flag", "co_flag", "co_units",
+      "tvoc_raw", "tvoc_ppb", "tvoc_flag", "tvoc_units",
+      "temperature_f_raw", "temperature_c", "temperature_flag",
+      "humidity_raw", "relative_humidity_percent", "humidity_flag",
       "reading_status_normalized", "particleprotocol_version",
       "pod_serial_number", "source_file", "report_block", "poc",
       "parameter_code", "regulatory_qa", "raw_series_key", "revision_count",
@@ -195,7 +209,7 @@ for (site_id in field_ids) {
     ))) |>
     dplyr::mutate(data_source = "Dallas AQMesh")
   bundle <- list(
-    schema_version = 4L,
+    schema_version = 8L,
     metadata = metadata,
     hourly = tibble::as_tibble(hourly),
     daily = tibble::as_tibble(daily),
@@ -203,7 +217,11 @@ for (site_id in field_ids) {
     raw_hourly = tibble::as_tibble(diagnostic_raw),
     provenance = list(
       source = "City of Dallas AQMesh ArcGIS hourly layer",
-      analytical_value = "pm2_5_scaled",
+      analytical_values = c(
+        "pm2_5_scaled", "pm10_scaled", "no2_scaled_ppb", "o3_scaled_ppb",
+        "so2_scaled_ppb", "co_scaled_normalized_to_ppm", "tvoc_scaled_ppb",
+        "temperature_f_converted_to_c", "humidity_percent"
+      ),
       regulatory_status = paste(
         "Non-regulatory, unverified community-sensor data; not a NAAQS determination"
       ),
@@ -218,6 +236,16 @@ for (site_id in field_ids) {
       last_date = max(hourly$date),
       hourly_rows = nrow(hourly),
       valid_hours = sum(is.finite(hourly$composite_pm25_ug_m3)),
+      valid_pm10_hours = sum(is.finite(hourly$composite_pm10_ug_m3)),
+      valid_no2_hours = sum(is.finite(hourly$composite_no2_ppb)),
+      valid_o3_hours = sum(is.finite(hourly$composite_o3_ppb)),
+      valid_so2_hours = sum(is.finite(hourly$composite_so2_ppb)),
+      valid_co_hours = sum(is.finite(hourly$composite_co_ppm)),
+      valid_tvoc_hours = sum(is.finite(hourly$composite_tvoc_ppb)),
+      valid_temperature_hours = sum(is.finite(hourly$composite_temperature_c)),
+      valid_humidity_hours = sum(
+        is.finite(hourly$composite_relative_humidity_percent)
+      ),
       qa_fallback_hours = sum(
         hourly$qa_fallback & is.finite(hourly$composite_pm25_ug_m3)
       ),
@@ -233,6 +261,10 @@ for (site_id in field_ids) {
     )
   daily_indexes[[site_id]] <- daily
   event_indexes[[site_id]] <- events
+  regional_measurement_daily_rows[[site_id]] <-
+    pm25_build_regional_measurement_daily(
+      hourly, tibble::tibble(data_source = "Dallas AQMesh")
+    )
   regional_hourly_rows[[site_id]] <- hourly_utc |>
     dplyr::select(
       "aqs_site_id", "datetime_utc", "composite_pm25_ug_m3"
@@ -260,6 +292,10 @@ regional_reach <- pm25_daily_reach(regional_daily)
 regional_event_links <- pm25_build_regional_event_links(
   event_index, station_index
 )
+regional_measurement_daily <- dplyr::bind_rows(
+  regional_measurement_daily_rows
+) |>
+  dplyr::arrange(.data$measurement, .data$date, .data$aqs_site_id)
 regional_hourly <- pm25_build_regional_hourly(
   dplyr::bind_rows(regional_hourly_rows), station_index
 )
@@ -278,6 +314,10 @@ atomic_save_rds_xz(regional_daily, file.path(cache_dir, "regional_daily.rds"))
 atomic_save_rds_xz(regional_reach, file.path(cache_dir, "regional_reach.rds"))
 atomic_save_rds_xz(
   regional_event_links, file.path(cache_dir, "regional_event_links.rds")
+)
+atomic_save_rds_xz(
+  regional_measurement_daily,
+  file.path(cache_dir, "regional_measurement_daily.rds")
 )
 hourly_directory <- file.path(cache_dir, "regional_hourly")
 hourly_temporary <- tempfile("regional_hourly_", tmpdir = cache_dir)
@@ -307,6 +347,7 @@ regional_files <- c(
   regional_daily = "regional_daily.rds",
   regional_reach = "regional_reach.rds",
   regional_event_links = "regional_event_links.rds",
+  regional_measurement_daily = "regional_measurement_daily.rds",
   regional_hourly_index = "regional_hourly_index.rds",
   spatial_support = "spatial_support.rds",
   spatial_validation = "spatial_validation.rds"
@@ -314,7 +355,7 @@ regional_files <- c(
 regional_hourly_files <- regional_hourly$index$years$file
 all_regional_files <- c(regional_files, regional_hourly_files)
 manifest <- list(
-  schema_version = 5L,
+  schema_version = 11L,
   generated_at_utc = format(Sys.time(), tz = "UTC", usetz = TRUE),
   data_sources = c("TCEQ", "Dallas AQMesh"),
   source_counts = as.list(table(station_index$data_source)),
@@ -329,13 +370,34 @@ manifest <- list(
     source_cache = normalizePath(tceq_cache, winslash = "/"),
     cache_manifest_sha256 = sha256_file(file.path(tceq_cache, "cache_manifest.json")),
     raw_manifest_sha256 = tceq_manifest$raw_manifest_sha256,
-    parameter_priority = c("88101", "88502")
+    parameter_priority = c("88101", "88502"),
+    analytical_values = list(
+      pm25 = "88101 with 88502 fallback in µg/m³",
+      pm10 = "81102 STP with 85101 local-conditions fallback in µg/m³",
+      no2 = "42602 in ppb",
+      o3 = "44201 in ppb",
+      so2 = "42401 in ppb",
+      co = "42101 in ppm",
+      tvoc = "Not included: TCEQ total NMOC is not treated as equivalent to AQMesh TVOC",
+      temperature = "62101 converted from degrees Fahrenheit to degrees Celsius",
+      relative_humidity = "62201 in percent"
+    )
   ),
   dallas_aqmesh = list(
     source_import = normalizePath(aqmesh_import, winslash = "/"),
     import_metadata_sha256 = sha256_file(file.path(aqmesh_import, "import_metadata.json")),
     raw_download_manifest_sha256 = aqmesh_manifest$raw_download_manifest_sha256,
-    analytical_value = "pm2_5_scaled",
+    analytical_values = list(
+      pm25 = "pm2_5_scaled in µg/m³",
+      pm10 = "pm10_scaled in µg/m³",
+      no2 = "no2_scaled ppb records",
+      o3 = "o3_scaled ppb records",
+      so2 = "so2_scaled ppb records",
+      co = "co_scaled records normalized to ppm from source ppm or ppb units",
+      tvoc = "tvoc_scaled ppb records; AQMesh-only and non-regulatory",
+      temperature = "temperature_f converted to degrees Celsius",
+      relative_humidity = "humidity in percent"
+    ),
     revision_rule = aqmesh_manifest$revision_rule,
     regulatory_status = "Non-regulatory, unverified community-sensor data"
   ),
@@ -353,6 +415,8 @@ manifest <- list(
     balanced_participation_minimum_network_sites = 3L,
     hourly_rows = sum(regional_hourly$index$years$rows),
     hourly_files = as.list(regional_hourly_files),
+    measurement_daily_rows = nrow(regional_measurement_daily),
+    measurements = as.list(sort(unique(regional_measurement_daily$measurement))),
     grid_cells = sum(spatial_support$grid$inside_region),
     validation = spatial_validation,
     files = as.list(regional_files),

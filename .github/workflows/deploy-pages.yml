@@ -47,11 +47,11 @@ jobs:
             any::digest
             any::shinylive
 
-      - name: Check out the stable dashboard
+      - name: Check out the primary dashboard
         uses: actions/checkout@v6
         with:
           ref: main
-          path: stable-source
+          path: primary-source
 
       - name: Check out the multi-pollutant dashboard
         uses: actions/checkout@v6
@@ -65,12 +65,14 @@ jobs:
           ref: feature/fire-wind-explorer
           path: fire-wind-source
 
-      - name: Build the stable dashboard
-        working-directory: stable-source
-        run: >-
-          Rscript --vanilla scripts/build_shinylive.R
-          --cache-dir=tceq_pm25_dashboard/deploy_cache
-          --output-dir=../_site
+      - name: Build the primary dashboard
+        working-directory: primary-source
+        run: |
+          test -s tceq_pm25_dashboard/fire_context.rds
+          test -s tceq_pm25_dashboard/aqmesh_portal_snapshot.rds
+          Rscript --vanilla scripts/build_shinylive.R \
+            --cache-dir=tceq_pm25_dashboard/deploy_cache \
+            --output-dir=../_site
 
       - name: Build the multi-pollutant preview
         working-directory: multi-pollutant-source

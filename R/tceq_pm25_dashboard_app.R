@@ -5,6 +5,185 @@ tceq_dashboard_plot_config <- function(plot) {
   )
 }
 
+tceq_dashboard_measurement_catalog <- function() {
+  tibble::tribble(
+    ~key, ~label, ~short_label, ~unit, ~value_column, ~flag_column,
+    ~count_column, ~fixed_min, ~fixed_max, ~adaptive_floor, ~zero_based,
+    "pm25", "PM2.5", "PM2.5", "µg/m³", "composite_pm25_ug_m3",
+    "value_flag_summary", "contributing_records", 0, 50, 35, TRUE,
+    "pm10", "PM10", "PM10", "µg/m³", "composite_pm10_ug_m3",
+    "pm10_flag_summary", "pm10_contributing_records", 0, 100, 50, TRUE,
+    "no2", "Nitrogen dioxide (NO₂)", "NO₂", "ppb", "composite_no2_ppb",
+    "no2_flag_summary", "no2_contributing_records", 0, 100, 50, TRUE,
+    "o3", "Ozone (O₃)", "O₃", "ppb", "composite_o3_ppb",
+    "o3_flag_summary", "o3_contributing_records", 0, 100, 50, TRUE,
+    "so2", "Sulfur dioxide (SO₂)", "SO₂", "ppb", "composite_so2_ppb",
+    "so2_flag_summary", "so2_contributing_records", 0, 100, 50, TRUE,
+    "co", "Carbon monoxide (CO)", "CO", "ppm", "composite_co_ppm",
+    "co_flag_summary", "co_contributing_records", 0, 5, 2, TRUE,
+    "tvoc", "Total volatile organic compounds (TVOC)", "TVOC", "ppb",
+    "composite_tvoc_ppb", "tvoc_flag_summary", "tvoc_contributing_records",
+    0, 100, 50, TRUE,
+    "temperature", "Temperature", "Temperature", "°C",
+    "composite_temperature_c", "temperature_flag_summary",
+    "temperature_contributing_records", -10, 45, NA_real_, FALSE,
+    "humidity", "Relative humidity", "Humidity", "%",
+    "composite_relative_humidity_percent", "humidity_flag_summary",
+    "humidity_contributing_records", 0, 100, NA_real_, TRUE
+  )
+}
+
+tceq_dashboard_temperature_unit <- function(unit = "C") {
+  unit <- toupper(as.character(unit)[1])
+  if (!unit %in% c("C", "F")) "C" else unit
+}
+
+tceq_dashboard_convert_temperature <- function(value, unit = "C") {
+  if (identical(tceq_dashboard_temperature_unit(unit), "F")) {
+    value * 9 / 5 + 32
+  } else value
+}
+
+tceq_dashboard_measurement_info <- function(key, temperature_unit = "C") {
+  catalog <- tceq_dashboard_measurement_catalog()
+  selected <- catalog[catalog$key == key, , drop = FALSE]
+  if (!nrow(selected)) stop("Unknown dashboard measurement: ", key)
+  if (identical(key, "temperature") &&
+      identical(tceq_dashboard_temperature_unit(temperature_unit), "F")) {
+    selected$unit <- "°F"
+    selected$fixed_min <- tceq_dashboard_convert_temperature(
+      selected$fixed_min, "F"
+    )
+    selected$fixed_max <- tceq_dashboard_convert_temperature(
+      selected$fixed_max, "F"
+    )
+    if (is.finite(selected$adaptive_floor)) {
+      selected$adaptive_floor <- tceq_dashboard_convert_temperature(
+        selected$adaptive_floor, "F"
+      )
+    }
+  }
+  selected[1, , drop = FALSE]
+}
+
+tceq_dashboard_supported_measurements <- function(bundle) {
+  catalog <- tceq_dashboard_measurement_catalog()
+  supported <- vapply(catalog$value_column, function(column) {
+    column %in% names(bundle$hourly) && any(is.finite(bundle$hourly[[column]]))
+  }, logical(1))
+  catalog[supported, , drop = FALSE]
+}
+
+tceq_dashboard_measurement_hourly <- function(
+    bundle, key, temperature_unit = "C") {
+  info <- tceq_dashboard_measurement_info(key, temperature_unit)
+  hourly <- bundle$hourly
+  value_column <- info$value_column[[1]]
+  if (!value_column %in% names(hourly)) {
+    stop(info$label[[1]], " is not available for this monitoring site.")
+  }
+  flag_column <- info$flag_column[[1]]
+  count_column <- info$count_column[[1]]
+  hourly$display_value <- as.numeric(hourly[[value_column]])
+  if (identical(key, "temperature")) {
+    hourly$display_value <- tceq_dashboard_convert_temperature(
+      hourly$display_value, temperature_unit
+    )
+  }
+  hourly$display_flag <- if (flag_column %in% names(hourly)) {
+    dplyr::coalesce(as.character(hourly[[flag_column]]), "")
+  } else ""
+  hourly$display_contributors <- if (count_column %in% names(hourly)) {
+    dplyr::coalesce(as.integer(hourly[[count_column]]), 0L)
+  } else as.integer(is.finite(hourly$display_value))
+  if (!identical(key, "pm25")) {
+    source <- if (
+      "data_source" %in% names(bundle$metadata) && nrow(bundle$metadata)
+    ) as.character(bundle$metadata$data_source[[1]]) else NA_character_
+    if (identical(source, "TCEQ")) {
+      qa_fallback_column <- paste0("tceq_", key, "_qa_fallback")
+      qa_unavailable_column <- paste0("tceq_", key, "_qa_status_unavailable")
+      qa_fallback <- if (qa_fallback_column %in% names(hourly)) {
+        dplyr::coalesce(as.logical(hourly[[qa_fallback_column]]), FALSE)
+      } else rep(FALSE, nrow(hourly))
+      qa_unavailable <- if (qa_unavailable_column %in% names(hourly)) {
+        dplyr::coalesce(as.logical(hourly[[qa_unavailable_column]]), FALSE)
+      } else rep(FALSE, nrow(hourly))
+      hourly$composite_selection <- dplyr::case_when(
+        !is.finite(hourly$display_value) ~ "missing",
+        qa_fallback ~ "tceq_nonregulatory_qa_fallback",
+        qa_unavailable ~ "tceq_qa_status_unavailable",
+        TRUE ~ "tceq_regulatory_qa_preferred"
+      )
+    } else {
+      fold <- if ("dst_fold_count" %in% names(hourly)) {
+        dplyr::coalesce(as.integer(hourly$dst_fold_count), 0L)
+      } else rep(0L, nrow(hourly))
+      hourly$composite_selection <- dplyr::case_when(
+        !is.finite(hourly$display_value) ~ "missing",
+        fold > 1L ~ "aqmesh_scaled_dst_fold_median",
+        source %in% "AQMesh portal" ~ "aqmesh_scaled_portal_export",
+        TRUE ~ "aqmesh_scaled_latest_revision"
+      )
+    }
+  } else if (!"composite_selection" %in% names(hourly)) {
+    hourly$composite_selection <- ifelse(
+      is.finite(hourly$display_value), "site_hour_composite", "missing"
+    )
+  }
+  hourly
+}
+
+tceq_dashboard_measurement_daily <- function(hourly) {
+  hourly |>
+    dplyr::group_by(.data$date) |>
+    dplyr::summarise(
+      valid_hours = sum(is.finite(.data$display_value)),
+      daily_average = tceq_safe_mean(.data$display_value),
+      daily_minimum = if (any(is.finite(.data$display_value))) {
+        min(.data$display_value[is.finite(.data$display_value)])
+      } else NA_real_,
+      daily_maximum = tceq_safe_max(.data$display_value),
+      daily_median = tceq_safe_median(.data$display_value),
+      daily_iqr = tceq_safe_iqr(.data$display_value),
+      .groups = "drop"
+    )
+}
+
+tceq_dashboard_pm25_sites <- function(station_index) {
+  if (!"valid_hours" %in% names(station_index)) return(station_index)
+  station_index[
+    is.finite(station_index$valid_hours) & station_index$valid_hours > 0L,
+    , drop = FALSE
+  ]
+}
+
+tceq_dashboard_regional_marker_radius <- function(data_source, value) {
+  base <- ifelse(data_source == "TCEQ", 7, 4)
+  ifelse(is.finite(value), base, pmax(2.5, base * 0.65))
+}
+
+tceq_complete_measurement_heatmap <- function(
+    hourly, start_date, end_date, maximum_days = 90L) {
+  dates <- tceq_validate_heatmap_range(start_date, end_date, maximum_days)
+  tibble::tibble(date = seq(dates[1], dates[2], by = "day")) |>
+    tidyr::crossing(hour = 0:23) |>
+    dplyr::left_join(
+      hourly |>
+        dplyr::select(dplyr::all_of(c(
+          "date", "hour", "display_value", "display_flag",
+          "display_contributors", "composite_selection"
+        ))),
+      by = c("date", "hour")
+    ) |>
+    dplyr::mutate(
+      hour_lstd = sprintf("%02d:00", .data$hour),
+      composite_selection = dplyr::coalesce(.data$composite_selection, "missing"),
+      display_flag = dplyr::coalesce(.data$display_flag, ""),
+      display_contributors = dplyr::coalesce(.data$display_contributors, 0L)
+    )
+}
+
 tceq_dashboard_regional_concentration_upper <- function() 30
 
 tceq_dashboard_regional_frame_labels <- function(frame, metric) {
@@ -38,19 +217,26 @@ tceq_dashboard_site_choices <- function(station_index) {
   )
 }
 
-tceq_dashboard_default_dates <- function(bundle, days = 30L) {
-  bounds <- tceq_dashboard_date_bounds(bundle)
+tceq_dashboard_default_dates <- function(bundle, days = 30L, measurement = "pm25") {
+  bounds <- tceq_dashboard_date_bounds(bundle, measurement)
   tceq_dashboard_window_dates(bounds[1], bounds[2], days, bounds[2])
 }
 
-tceq_dashboard_date_bounds <- function(bundle) {
+tceq_dashboard_date_bounds <- function(bundle, measurement = "pm25") {
   dates <- as.Date(bundle$hourly$date)
   if (!length(dates) || all(is.na(dates))) {
     stop("The site bundle does not contain usable hourly dates.")
   }
-  finite <- dates[is.finite(bundle$hourly$composite_pm25_ug_m3)]
-  last_date <- if (length(finite)) max(finite, na.rm = TRUE) else max(dates, na.rm = TRUE)
-  as.Date(c(min(dates, na.rm = TRUE), last_date))
+  info <- tceq_dashboard_measurement_info(measurement)
+  value_column <- info$value_column[[1]]
+  if (!value_column %in% names(bundle$hourly)) {
+    stop(info$label[[1]], " is not available for this monitoring site.")
+  }
+  finite <- dates[is.finite(bundle$hourly[[value_column]])]
+  if (!length(finite)) {
+    stop(info$label[[1]], " has no valid values for this monitoring site.")
+  }
+  range(finite, na.rm = TRUE)
 }
 
 tceq_dashboard_window_dates <- function(
@@ -130,8 +316,8 @@ tceq_dashboard_event_table <- function(events) {
       `Lowest core median` = round(.data$min_core_daily_median_ug_m3, 1),
       `Lowest core IQR` = round(.data$min_core_daily_iqr_ug_m3, 1),
       `QA note` = dplyr::case_when(
-        .data$data_source == "Dallas AQMesh" ~
-          "Non-regulatory Dallas AQMesh screening data",
+        .data$data_source %in% c("Dallas AQMesh", "AQMesh portal") ~
+          "Non-regulatory AQMesh screening data",
         .data$parameter_fallback & .data$qa_fallback ~ "Includes 88502 parameter fallback and QA-fallback values",
         .data$parameter_fallback ~ "Includes 88502 parameter-fallback values",
         .data$qa_fallback ~ "Includes QA-fallback values",
@@ -144,7 +330,7 @@ tceq_dashboard_event_table <- function(events) {
 tceq_dashboard_raw_choices <- function(raw) {
   if (!nrow(raw)) return(character())
   if ("data_source" %in% names(raw) &&
-      any(raw$data_source == "Dallas AQMesh", na.rm = TRUE)) {
+      any(raw$data_source %in% c("Dallas AQMesh", "AQMesh portal"))) {
     choices <- raw |>
       dplyr::group_by(.data$raw_series_key, .data$pod_serial_number) |>
       dplyr::summarise(
@@ -191,8 +377,10 @@ tceq_dashboard_raw_choices <- function(raw) {
 tceq_dashboard_yearly_quality <- function(bundle) {
   hourly <- bundle$hourly
   if (!nrow(hourly)) return(tibble::tibble())
-  first_date <- min(hourly$date)
-  last_date <- max(hourly$date)
+  pm25_dates <- hourly$date[is.finite(hourly$composite_pm25_ug_m3)]
+  if (!length(pm25_dates)) return(tibble::tibble())
+  first_date <- min(pm25_dates)
+  last_date <- max(pm25_dates)
   years <- seq.int(
     as.integer(format(first_date, "%Y")), as.integer(format(last_date, "%Y"))
   )
@@ -203,7 +391,7 @@ tceq_dashboard_yearly_quality <- function(bundle) {
     x <- hourly[hourly$date >= year_start & hourly$date <= year_end, , drop = FALSE]
     is_aqmesh <- !is.null(bundle$metadata) &&
       "data_source" %in% names(bundle$metadata) &&
-      identical(as.character(bundle$metadata$data_source[1]), "Dallas AQMesh")
+      bundle$metadata$data_source[1] %in% c("Dallas AQMesh", "AQMesh portal")
     primary <- if (is_aqmesh) {
       sum(is.finite(x$composite_pm25_ug_m3), na.rm = TRUE)
     } else {
@@ -230,7 +418,8 @@ tceq_dashboard_yearly_quality <- function(bundle) {
 tceq_dashboard_server <- function(
     station_index, event_index, load_bundle, cache_manifest = list(),
     cache_stale = FALSE, load_regional = function(name) NULL,
-    regional_available = FALSE) {
+    regional_available = FALSE, portal_bundle = NULL,
+    regional_portal = pm25_portal_regional_inputs(portal_bundle)) {
   if (!"data_source" %in% names(station_index)) {
     station_index$data_source <- "TCEQ"
     station_index$network_label <- "Texas Commission on Environmental Quality"
@@ -252,29 +441,78 @@ tceq_dashboard_server <- function(
   force(cache_stale)
   force(load_regional)
   force(regional_available)
+  site_station_index <- dplyr::bind_rows(station_index, portal_bundle$metadata)
+  site_event_index <- dplyr::bind_rows(event_index, portal_bundle$events)
+  regional_stations <- dplyr::bind_rows(station_index, regional_portal$station)
+  regional_stations$source_label <- if (is.null(regional_portal)) {
+    regional_stations$data_source
+  } else dplyr::coalesce(
+    regional_stations$source_label, regional_stations$data_source
+  )
+  regional_events <- dplyr::bind_rows(event_index, regional_portal$events) |>
+    dplyr::filter(.data$event_type == "multi_day") |>
+    dplyr::mutate(event_key = pm25_event_key(.data$aqs_site_id, .data$event_id))
+  regional_portal_links <- NULL
 
   function(input, output, session) {
     rv <- shiny::reactiveValues(
-      site = tceq_dashboard_default_site(station_index),
+      site = tceq_dashboard_default_site(site_station_index),
       window_days = 30L,
       pending_date_range = NULL,
-      regional_animation = NULL
+      regional_animation = NULL,
+      spatial_animation = NULL
     )
 
     available_stations <- shiny::reactive({
       requested <- input$data_source
-      if (is.null(requested) || identical(requested, "Combined")) {
-        station_index
+      stations <- if (is.null(requested) || identical(requested, "Combined")) {
+        site_station_index
       } else {
-        station_index[station_index$data_source == requested, , drop = FALSE]
+        site_station_index[site_station_index$data_source == requested, , drop = FALSE]
       }
+      if (identical(input$dashboard_tabs, "events")) {
+        stations <- tceq_dashboard_pm25_sites(stations)
+      }
+      stations
     })
     selected_site <- shiny::reactive(rv$site)
     site_record <- shiny::reactive({
-      station_index[station_index$aqs_site_id == selected_site(), , drop = FALSE]
+      site_station_index[site_station_index$aqs_site_id == selected_site(), , drop = FALSE]
     })
-    site_bundle <- shiny::reactive(load_bundle(selected_site()))
-    date_bounds <- shiny::reactive(tceq_dashboard_date_bounds(site_bundle()))
+    site_bundle <- shiny::reactive({
+      if (!is.null(portal_bundle) && selected_site() == portal_bundle$metadata$aqs_site_id) {
+        return(portal_bundle)
+      }
+      load_bundle(selected_site())
+    })
+    supported_measurements <- shiny::reactive(
+      tceq_dashboard_supported_measurements(site_bundle())
+    )
+    site_temperature_unit <- shiny::reactive(
+      tceq_dashboard_temperature_unit(input$temperature_unit)
+    )
+    selected_measurement <- shiny::reactive({
+      supported <- supported_measurements()
+      if (identical(input$dashboard_tabs, "events") &&
+          "pm25" %in% supported$key) return("pm25")
+      requested <- input$measurement
+      if (is.null(requested) || !requested %in% supported$key) {
+        if ("pm25" %in% supported$key) "pm25" else supported$key[[1]]
+      } else requested
+    })
+    measurement_info <- shiny::reactive(
+      tceq_dashboard_measurement_info(
+        selected_measurement(), site_temperature_unit()
+      )
+    )
+    measurement_hourly <- shiny::reactive(
+      tceq_dashboard_measurement_hourly(
+        site_bundle(), selected_measurement(), site_temperature_unit()
+      )
+    )
+    date_bounds <- shiny::reactive(tceq_dashboard_date_bounds(
+      site_bundle(), selected_measurement()
+    ))
 
     input_date_range <- function() {
       dates <- input$date_range
@@ -302,7 +540,7 @@ tceq_dashboard_server <- function(
       invisible(dates)
     }
 
-    shiny::observeEvent(input$data_source, {
+    shiny::observeEvent(list(input$data_source, input$dashboard_tabs), {
       stations <- available_stations()
       shiny::req(nrow(stations) > 0L)
       selected <- rv$site
@@ -315,7 +553,12 @@ tceq_dashboard_server <- function(
         session, "site", choices = tceq_dashboard_site_choices(stations),
         selected = selected
       )
-    }, ignoreInit = FALSE)
+    }, ignoreInit = FALSE, priority = 100)
+
+    shiny::observeEvent(input$dashboard_tabs, {
+      if (!identical(input$dashboard_tabs, "events")) return()
+      shiny::updateSelectInput(session, "measurement", selected = "pm25")
+    }, ignoreInit = TRUE, priority = 90)
 
     shiny::observeEvent(input$site, {
       if (!is.null(input$site) && input$site %in% available_stations()$aqs_site_id) {
@@ -333,10 +576,12 @@ tceq_dashboard_server <- function(
       }
     })
 
-    shiny::observeEvent(selected_site(), {
+    shiny::observeEvent(list(selected_site(), selected_measurement()), {
       bundle <- site_bundle()
-      bounds <- tceq_dashboard_date_bounds(bundle)
-      default_dates <- tceq_dashboard_default_dates(bundle, rv$window_days)
+      bounds <- tceq_dashboard_date_bounds(bundle, selected_measurement())
+      default_dates <- tceq_dashboard_default_dates(
+        bundle, rv$window_days, selected_measurement()
+      )
       shiny::updateSelectInput(session, "site", selected = selected_site())
       update_date_window(default_dates, bounds)
     }, ignoreInit = FALSE)
@@ -393,14 +638,14 @@ tceq_dashboard_server <- function(
 
     shiny::observeEvent(input$date_latest, {
       update_date_window(tceq_dashboard_default_dates(
-        site_bundle(), rv$window_days
+        site_bundle(), rv$window_days, selected_measurement()
       ))
     }, ignoreInit = TRUE)
 
     selected_dates <- shiny::reactive({
       bundle <- site_bundle()
       if (is.null(input$date_range) || length(input$date_range) != 2L) {
-        return(tceq_dashboard_default_dates(bundle))
+        return(tceq_dashboard_default_dates(bundle, measurement = selected_measurement()))
       }
       dates <- tryCatch(
         tceq_validate_heatmap_range(input$date_range[1], input$date_range[2]),
@@ -456,13 +701,26 @@ tceq_dashboard_server <- function(
       site_bundle()$hourly |>
         dplyr::filter(.data$date >= dates[1], .data$date <= dates[2])
     })
+    filtered_measurement_hourly <- shiny::reactive({
+      dates <- selected_dates()
+      measurement_hourly() |>
+        dplyr::filter(.data$date >= dates[1], .data$date <= dates[2])
+    })
+    measurement_daily <- shiny::reactive(
+      tceq_dashboard_measurement_daily(measurement_hourly())
+    )
+    filtered_measurement_daily <- shiny::reactive({
+      dates <- selected_dates()
+      measurement_daily() |>
+        dplyr::filter(.data$date >= dates[1], .data$date <= dates[2])
+    })
     filtered_daily <- shiny::reactive({
       dates <- selected_dates()
       site_bundle()$daily |>
         dplyr::filter(.data$date >= dates[1], .data$date <= dates[2])
     })
     site_events <- shiny::reactive({
-      events <- event_index[event_index$aqs_site_id == selected_site(), , drop = FALSE]
+      events <- site_event_index[site_event_index$aqs_site_id == selected_site(), , drop = FALSE]
       requested <- input$event_type
       if (!is.null(requested) && requested != "all") {
         events <- events[events$event_type == requested, , drop = FALSE]
@@ -494,8 +752,12 @@ tceq_dashboard_server <- function(
     output$site_map <- leaflet::renderLeaflet({
       selected <- selected_site()
       locations <- available_stations()
+      locations <- locations[is.finite(locations$latitude) & is.finite(locations$longitude), ]
+      shiny::validate(shiny::need(nrow(locations) > 0L, "No verified map coordinates for this network."))
+      networks <- c("TCEQ" = "#16697A", "Dallas AQMesh" = "#7C3AED",
+        "AQMesh portal" = "#087766")
       network_colors <- ifelse(
-        locations$data_source == "TCEQ", "#16697A", "#7C3AED"
+        locations$data_source %in% names(networks), networks[locations$data_source], "#64676C"
       )
       marker_colors <- ifelse(
         locations$aqs_site_id == selected, "#D97706", network_colors
@@ -515,6 +777,7 @@ tceq_dashboard_server <- function(
         locations$first_date, locations$last_date
       )
       focus <- locations[locations$aqs_site_id == selected, , drop = FALSE]
+      if (!nrow(focus)) focus <- locations[1, , drop = FALSE]
       leaflet::leaflet(locations) |>
         leaflet::addTiles(
           urlTemplate = paste0(
@@ -543,8 +806,9 @@ tceq_dashboard_server <- function(
         ) |>
         leaflet::addLegend(
           position = "bottomright",
-          colors = c("#16697A", "#7C3AED", "#D97706"),
-          labels = c("TCEQ", "Dallas AQMesh", "Selected"), opacity = 0.9,
+          colors = c(unname(networks[names(networks) %in% locations$data_source]), "#D97706"),
+          labels = c(names(networks)[names(networks) %in% locations$data_source], "Selected"),
+          opacity = 0.9,
           title = "Monitoring network"
         ) |>
         leaflet::setView(focus$longitude[1], focus$latitude[1], zoom = 9)
@@ -563,7 +827,11 @@ tceq_dashboard_server <- function(
       shiny::tagList(
         shiny::div(class = "selected-site-name", x$site_name),
         shiny::div(class = "site-meta", paste(x$data_source, "·", identity)),
-        shiny::div(class = "site-meta", paste0(x$city, " · ", x$county, " County")),
+        shiny::div(class = "site-meta", if (x$data_source == "AQMesh portal") {
+          if (is.finite(x$latitude) && is.finite(x$longitude)) {
+            "Portal export · GPS location supplied"
+          } else "Portal export · GPS coordinates unavailable"
+        } else paste0(x$city, " · ", x$county, " County")),
         shiny::div(
           class = "site-meta",
           paste(x$first_date, "to", x$last_date, "·", x$time_label)
@@ -571,28 +839,89 @@ tceq_dashboard_server <- function(
       )
     })
 
+    output$measurement_control <- shiny::renderUI({
+      if (identical(input$dashboard_tabs, "events")) {
+        return(shiny::tagList(
+          shiny::div(
+            class = "fixed-measurement-label",
+            shiny::strong("Displayed measurement"),
+            shiny::div("PM2.5")
+          ),
+          shiny::helpText(
+            "This section uses PM2.5 exclusively for event identification and comparison."
+          )
+        ))
+      }
+      supported <- supported_measurements()
+      choices <- stats::setNames(supported$key, supported$label)
+      shiny::tagList(
+        shiny::selectInput(
+          "measurement", "Displayed measurement",
+          choices = choices, selected = selected_measurement()
+        ),
+        if (site_record()$data_source == "TCEQ") {
+          shiny::helpText(
+            paste(
+              "TCEQ measurements use regulatory-QA records when available.",
+              "Temperature is converted from °F to °C; PM2.5 event classifications",
+              "remain unchanged.",
+              if (identical(selected_measurement(), "pm10")) {
+                paste(
+                  "TCEQ PM10 prefers parameter 81102 at standard conditions and",
+                  "uses 85101 at local conditions as a documented fallback. It is",
+                  "not method-equivalent to the AQMesh scaled PM10 field."
+                )
+              } else ""
+            )
+          )
+        } else {
+          shiny::helpText(
+            paste(
+              "AQMesh measurements are non-regulatory screening data.",
+              "PM2.5 event classifications remain unchanged."
+            )
+          )
+        }
+      )
+    })
+
+    output$temperature_unit_control <- shiny::renderUI({
+      if (!identical(selected_measurement(), "temperature") ||
+          identical(input$dashboard_tabs, "events")) return(NULL)
+      shiny::selectInput(
+        "temperature_unit", "Temperature units",
+        choices = c("Celsius (°C)" = "C", "Fahrenheit (°F)" = "F"),
+        selected = site_temperature_unit()
+      )
+    })
+
     selected_values <- shiny::reactive({
-      x <- filtered_hourly()$composite_pm25_ug_m3
+      x <- filtered_measurement_hourly()$display_value
       x[is.finite(x)]
     })
     output$kpi_coverage <- shiny::renderText({
-      h <- filtered_hourly()
-      sprintf("%.1f%%", 100 * sum(is.finite(h$composite_pm25_ug_m3)) /
+      h <- filtered_measurement_hourly()
+      sprintf("%.1f%%", 100 * sum(is.finite(h$display_value)) /
                 (as.integer(diff(selected_dates())) + 1L) / 24)
     })
     output$kpi_latest <- shiny::renderText({
-      finite <- site_bundle()$hourly$date[
-        is.finite(site_bundle()$hourly$composite_pm25_ug_m3)
-      ]
+      h <- measurement_hourly()
+      finite <- h$date[is.finite(h$display_value)]
       if (length(finite)) as.character(max(finite)) else "No valid values"
     })
     output$kpi_max <- shiny::renderText({
       x <- selected_values()
-      if (length(x)) sprintf("%.1f µg/m³", max(x)) else "—"
+      if (length(x)) {
+        sprintf("%.1f %s", max(x), measurement_info()$unit)
+      } else "—"
     })
     output$kpi_p95 <- shiny::renderText({
       x <- selected_values()
-      if (length(x)) sprintf("%.1f µg/m³", stats::quantile(x, 0.95)) else "—"
+      if (length(x)) {
+        sprintf(
+          "%.1f %s", stats::quantile(x, 0.95), measurement_info()$unit
+        )
+      } else "—"
     })
     output$kpi_spikes <- shiny::renderText({
       dates <- selected_dates()
@@ -612,37 +941,74 @@ tceq_dashboard_server <- function(
     })
 
     output$overview_daily_plot <- plotly::renderPlotly({
-      d <- filtered_daily()
+      d <- filtered_measurement_daily()
+      info <- measurement_info()
       shiny::validate(shiny::need(nrow(d), "No daily summaries in this period."))
       p <- plotly::plot_ly()
       p <- plotly::add_lines(
-        p, data = d, x = ~date, y = ~computed_daily_avg_ug_m3,
+        p, data = d, x = ~date, y = ~daily_average,
         name = "Daily average", line = list(color = "#16697A", width = 2),
         text = ~sprintf(
-          "%s<br>Average: %.1f µg/m³<br>Valid hours: %d",
-          date, computed_daily_avg_ug_m3, valid_hours
+          "%s<br>Average: %.1f %s<br>Valid hours: %d",
+          date, daily_average, info$unit, valid_hours
         ), hoverinfo = "text"
       )
+      if (identical(selected_measurement(), "temperature")) {
+        p <- plotly::add_lines(
+          p, data = d, x = ~date, y = ~daily_minimum,
+          name = "Daily minimum", line = list(color = "#2563EB", width = 1.5),
+          text = ~sprintf(
+            "%s<br>Minimum: %.1f %s<br>Valid hours: %d",
+            date, daily_minimum, info$unit, valid_hours
+          ), hoverinfo = "text"
+        )
+      }
       p <- plotly::add_lines(
-        p, data = d, x = ~date, y = ~computed_daily_max_ug_m3,
+        p, data = d, x = ~date, y = ~daily_maximum,
         name = "Daily maximum", line = list(color = "#D97706", width = 1.5),
         text = ~sprintf(
-          "%s<br>Maximum: %.1f µg/m³<br>Valid hours: %d",
-          date, computed_daily_max_ug_m3, valid_hours
+          "%s<br>Maximum: %.1f %s<br>Valid hours: %d",
+          date, daily_maximum, info$unit, valid_hours
         ), hoverinfo = "text"
       )
       p <- plotly::layout(
         p, xaxis = list(title = "Date"),
-        yaxis = list(title = "PM2.5 (µg/m³)", rangemode = "tozero"),
+        yaxis = list(
+          title = sprintf("%s (%s)", info$short_label, info$unit),
+          rangemode = if (isTRUE(info$zero_based)) "tozero" else "normal"
+        ),
         legend = list(orientation = "h", x = 0, y = 1.12),
         margin = list(t = 55)
       )
       tceq_dashboard_plot_config(p)
     })
 
+    output$overview_daily_title <- shiny::renderText({
+      paste(measurement_info()$short_label, "daily values in the selected period")
+    })
+    output$overview_method_note <- shiny::renderText({
+      if (identical(selected_measurement(), "pm25")) {
+        paste(
+          "Daily statistics are recalculated from the site composite.",
+          "PM2.5 event-eligible days require at least 18 valid hours."
+        )
+      } else {
+        paste(
+          measurement_info()$label,
+          if (identical(selected_measurement(), "temperature")) {
+            "daily minimum, average, and maximum are summaries of valid hourly values."
+          } else "daily average and maximum are summaries of valid hourly values.",
+          "The PM2.5 event counts above do not change with this selection."
+        )
+      }
+    })
+
     heatmap_data <- shiny::reactive({
       dates <- selected_dates()
-      tceq_complete_heatmap(site_bundle()$hourly, dates[1], dates[2]) |>
+      info <- measurement_info()
+      tceq_complete_measurement_heatmap(
+        measurement_hourly(), dates[1], dates[2]
+      ) |>
         dplyr::mutate(
           date_label = factor(
             as.character(.data$date),
@@ -650,17 +1016,18 @@ tceq_dashboard_server <- function(
           ),
           hour_label = factor(.data$hour_lstd, levels = sprintf("%02d:00", 0:23)),
           hover = sprintf(
-            "%s · %s site local time<br>PM2.5: %s<br>Selection: %s<br>Contributors: %s%s",
+            "%s · %s site local time<br>%s: %s<br>Selection: %s<br>Contributors: %s%s",
             .data$date, .data$hour_lstd,
+            info$short_label,
             ifelse(
-              is.finite(.data$composite_pm25_ug_m3),
-              sprintf("%.1f µg/m³", .data$composite_pm25_ug_m3), "missing"
+              is.finite(.data$display_value),
+              sprintf("%.1f %s", .data$display_value, info$unit), "missing"
             ),
             gsub("_", " ", .data$composite_selection),
-            dplyr::coalesce(as.character(.data$contributing_records), "0"),
+            dplyr::coalesce(as.character(.data$display_contributors), "0"),
             ifelse(
-              nzchar(.data$value_flag_summary),
-              paste0("<br>Flags: ", .data$value_flag_summary), ""
+              nzchar(.data$display_flag),
+              paste0("<br>Flags: ", .data$display_flag), ""
             )
           )
         )
@@ -668,20 +1035,33 @@ tceq_dashboard_server <- function(
 
     output$heatmap_plot <- plotly::renderPlotly({
       h <- heatmap_data()
+      info <- measurement_info()
       adaptive <- isTRUE(input$adaptive_heatmap)
-      upper <- if (adaptive && any(is.finite(h$composite_pm25_ug_m3))) {
-        max(35, stats::quantile(h$composite_pm25_ug_m3, 0.99, na.rm = TRUE))
-      } else 50
+      finite <- h$display_value[is.finite(h$display_value)]
+      limits <- c(info$fixed_min, info$fixed_max)
+      if (adaptive && length(finite)) {
+        if (isTRUE(info$zero_based)) {
+          upper <- stats::quantile(finite, 0.99, na.rm = TRUE)
+          if (is.finite(info$adaptive_floor)) upper <- max(info$adaptive_floor, upper)
+          limits <- c(0, upper)
+        } else {
+          limits <- as.numeric(stats::quantile(finite, c(0.01, 0.99), na.rm = TRUE))
+          if (!all(is.finite(limits)) || diff(limits) <= 0) limits <- c(
+            info$fixed_min, info$fixed_max
+          )
+        }
+      }
       g <- ggplot2::ggplot(
         h, ggplot2::aes(
           x = .data$hour_label, y = .data$date_label,
-          fill = .data$composite_pm25_ug_m3, text = .data$hover
+          fill = .data$display_value, text = .data$hover
         )
       ) +
         ggplot2::geom_tile() +
         ggplot2::scale_fill_viridis_c(
-          option = "C", limits = c(0, upper), oob = scales::squish,
-          na.value = "#D1D5DB", name = "PM2.5\n(µg/m³)"
+          option = "C", limits = limits, oob = scales::squish,
+          na.value = "#D1D5DB",
+          name = paste0(info$short_label, "\n(", info$unit, ")")
         ) +
         ggplot2::scale_y_discrete(limits = rev) +
         ggplot2::labs(x = "Hour (site local time)", y = "Date") +
@@ -698,15 +1078,24 @@ tceq_dashboard_server <- function(
 
     output$heatmap_caption <- shiny::renderText({
       dates <- selected_dates()
+      info <- measurement_info()
       scale_text <- if (isTRUE(input$adaptive_heatmap)) {
-        "Adaptive scale uses at least 35 µg/m³ and the selected period's 99th percentile."
+        "Adaptive scale uses the selected period's central range."
       } else {
-        "Fixed scale is capped visually at 50 µg/m³; hover shows uncapped values."
+        sprintf(
+          "Fixed scale spans %g–%g %s; hover shows uncapped values.",
+          info$fixed_min, info$fixed_max, info$unit
+        )
       }
       paste(
-        as.integer(dates[2] - dates[1]) + 1L, "days ·", scale_text,
+        as.integer(dates[2] - dates[1]) + 1L, "days ·",
+        info$short_label, "·", scale_text,
         "Gray cells are missing or quality-coded, not zero."
       )
+    })
+
+    output$heatmap_title <- shiny::renderText({
+      paste("Hourly", measurement_info()$short_label, "by date and hour")
     })
 
     output$event_table <- DT::renderDT({
@@ -810,8 +1199,8 @@ tceq_dashboard_server <- function(
         },
         if (event$qa_fallback) shiny::span(
           class = "qa-warning",
-          if (site_record()$data_source == "Dallas AQMesh") {
-            "Dallas AQMesh values are non-regulatory screening measurements"
+          if (site_record()$data_source %in% c("Dallas AQMesh", "AQMesh portal")) {
+            "AQMesh values are non-regulatory screening measurements"
           } else "Includes QA-fallback values"
         )
       )
@@ -921,13 +1310,14 @@ tceq_dashboard_server <- function(
     })
 
     output$diurnal_plot <- plotly::renderPlotly({
-      x <- site_bundle()$hourly |>
-        dplyr::filter(is.finite(.data$composite_pm25_ug_m3)) |>
+      info <- measurement_info()
+      x <- measurement_hourly() |>
+        dplyr::filter(is.finite(.data$display_value)) |>
         dplyr::group_by(.data$hour) |>
         dplyr::summarise(
-          q25 = stats::quantile(.data$composite_pm25_ug_m3, 0.25),
-          median = stats::median(.data$composite_pm25_ug_m3),
-          q75 = stats::quantile(.data$composite_pm25_ug_m3, 0.75),
+          q25 = stats::quantile(.data$display_value, 0.25),
+          median = stats::median(.data$display_value),
+          q75 = stats::quantile(.data$display_value, 0.75),
           .groups = "drop"
         )
       p <- plotly::plot_ly(x, x = ~hour)
@@ -938,26 +1328,33 @@ tceq_dashboard_server <- function(
       )
       p <- plotly::add_lines(
         p, y = ~median, name = "Median", line = list(color = "#16697A", width = 2.5),
-        text = ~sprintf("%02d:00 site local time<br>Median: %.1f µg/m³<br>IQR: %.1f–%.1f", hour, median, q25, q75),
+        text = ~sprintf(
+          "%02d:00 site local time<br>Median: %.1f %s<br>IQR: %.1f–%.1f",
+          hour, median, info$unit, q25, q75
+        ),
         hoverinfo = "text"
       )
       p <- plotly::layout(
         p, xaxis = list(title = "Hour (site local time)", dtick = 2),
-        yaxis = list(title = "PM2.5 (µg/m³)", rangemode = "tozero"),
+        yaxis = list(
+          title = sprintf("%s (%s)", info$short_label, info$unit),
+          rangemode = if (isTRUE(info$zero_based)) "tozero" else "normal"
+        ),
         legend = list(orientation = "h", x = 0, y = 1.12), margin = list(t = 55)
       )
       tceq_dashboard_plot_config(p)
     })
 
     output$seasonal_plot <- plotly::renderPlotly({
-      x <- site_bundle()$hourly |>
-        dplyr::filter(is.finite(.data$composite_pm25_ug_m3)) |>
+      info <- measurement_info()
+      x <- measurement_hourly() |>
+        dplyr::filter(is.finite(.data$display_value)) |>
         dplyr::mutate(month = as.integer(format(.data$date, "%m"))) |>
         dplyr::group_by(.data$month) |>
         dplyr::summarise(
-          q25 = stats::quantile(.data$composite_pm25_ug_m3, 0.25),
-          median = stats::median(.data$composite_pm25_ug_m3),
-          q75 = stats::quantile(.data$composite_pm25_ug_m3, 0.75), .groups = "drop"
+          q25 = stats::quantile(.data$display_value, 0.25),
+          median = stats::median(.data$display_value),
+          q75 = stats::quantile(.data$display_value, 0.75), .groups = "drop"
         )
       x$month_name <- factor(month.abb[x$month], levels = month.abb)
       p <- plotly::plot_ly(x, x = ~month_name)
@@ -968,36 +1365,70 @@ tceq_dashboard_server <- function(
       )
       p <- plotly::add_lines(
         p, y = ~median, name = "Median", line = list(color = "#D97706", width = 2.5),
-        text = ~sprintf("%s<br>Median: %.1f µg/m³<br>IQR: %.1f–%.1f", month_name, median, q25, q75),
+        text = ~sprintf(
+          "%s<br>Median: %.1f %s<br>IQR: %.1f–%.1f",
+          month_name, median, info$unit, q25, q75
+        ),
         hoverinfo = "text"
       )
       p <- plotly::layout(
         p, xaxis = list(title = "Month"),
-        yaxis = list(title = "PM2.5 (µg/m³)", rangemode = "tozero"),
+        yaxis = list(
+          title = sprintf("%s (%s)", info$short_label, info$unit),
+          rangemode = if (isTRUE(info$zero_based)) "tozero" else "normal"
+        ),
         legend = list(orientation = "h", x = 0, y = 1.12), margin = list(t = 55)
       )
       tceq_dashboard_plot_config(p)
     })
 
     output$long_term_plot <- plotly::renderPlotly({
-      d <- site_bundle()$daily
+      info <- measurement_info()
+      d <- measurement_daily()
       p <- plotly::plot_ly()
       p <- plotly::add_lines(
-        p, data = d, x = ~date, y = ~computed_daily_avg_ug_m3,
+        p, data = d, x = ~date, y = ~daily_average,
         name = "Daily average", line = list(color = "#16697A", width = 1),
-        hovertemplate = "%{x|%Y-%m-%d}<br>Average %{y:.1f} µg/m³<extra></extra>"
+        hovertemplate = paste0(
+          "%{x|%Y-%m-%d}<br>Average %{y:.1f} ", info$unit, "<extra></extra>"
+        )
       )
+      if (identical(selected_measurement(), "temperature")) {
+        p <- plotly::add_lines(
+          p, data = d, x = ~date, y = ~daily_minimum,
+          name = "Daily minimum", line = list(color = "#2563EB", width = 0.8),
+          hovertemplate = paste0(
+            "%{x|%Y-%m-%d}<br>Minimum %{y:.1f} ", info$unit,
+            "<extra></extra>"
+          )
+        )
+      }
       p <- plotly::add_lines(
-        p, data = d, x = ~date, y = ~computed_daily_max_ug_m3,
+        p, data = d, x = ~date, y = ~daily_maximum,
         name = "Daily maximum", line = list(color = "#D97706", width = 0.8),
-        hovertemplate = "%{x|%Y-%m-%d}<br>Maximum %{y:.1f} µg/m³<extra></extra>"
+        hovertemplate = paste0(
+          "%{x|%Y-%m-%d}<br>Maximum %{y:.1f} ", info$unit, "<extra></extra>"
+        )
       )
       p <- plotly::layout(
         p, xaxis = list(title = "Date", rangeslider = list(visible = TRUE)),
-        yaxis = list(title = "PM2.5 (µg/m³)", rangemode = "tozero"),
+        yaxis = list(
+          title = sprintf("%s (%s)", info$short_label, info$unit),
+          rangemode = if (isTRUE(info$zero_based)) "tozero" else "normal"
+        ),
         legend = list(orientation = "h", x = 0, y = 1.12), margin = list(t = 55)
       )
       tceq_dashboard_plot_config(p)
+    })
+
+    output$diurnal_title <- shiny::renderText({
+      paste("Typical", measurement_info()$short_label, "by hour")
+    })
+    output$seasonal_title <- shiny::renderText({
+      paste("Typical", measurement_info()$short_label, "by month")
+    })
+    output$long_term_title <- shiny::renderText({
+      paste(measurement_info()$short_label, "full site history")
     })
 
     yearly_quality <- shiny::reactive(tceq_dashboard_yearly_quality(site_bundle()))
@@ -1037,6 +1468,13 @@ tceq_dashboard_server <- function(
       character_flags <- sum(!is.na(raw$value_flag) & raw$value_flag != "NEG")
       fallback <- sum(hourly$qa_fallback & finite)
       parameter_fallback <- sum(hourly$parameter_fallback & finite)
+      if (site_record()$data_source == "AQMesh portal") {
+        return(shiny::div(class = "quality-summary",
+          shiny::span(shiny::strong(sum(finite)), " usable PM2.5 hours"),
+          shiny::span(shiny::strong(nrow(raw)), " reported hours"),
+          shiny::span(shiny::strong(negative + character_flags), " flagged PM2.5 records")
+        ))
+      }
       if (site_record()$data_source == "Dallas AQMesh") {
         revisions <- if ("revision_count" %in% names(raw)) {
           sum(pmax(raw$revision_count - 1L, 0L), na.rm = TRUE)
@@ -1097,7 +1535,12 @@ tceq_dashboard_server <- function(
     })
 
     output$source_method_note <- shiny::renderUI({
-      if (site_record()$data_source == "Dallas AQMesh") {
+      if (site_record()$data_source == "AQMesh portal") {
+        shiny::p(class = "method-note", paste(
+          "AQMeshData portal export. UTC intervals are displayed in Central time.",
+          "The dashboard screens scaled readings using available sensor states and numeric bounds."
+        ))
+      } else if (site_record()$data_source == "Dallas AQMesh") {
         shiny::p(
           class = "method-note",
           paste(
@@ -1118,11 +1561,6 @@ tceq_dashboard_server <- function(
       }
     })
 
-    regional_events <- event_index[event_index$event_type == "multi_day", , drop = FALSE]
-    regional_events$event_key <- pm25_event_key(
-      regional_events$aqs_site_id, regional_events$event_id
-    )
-
     regional_anchor <- shiny::reactive({
       shiny::req(nrow(regional_events) > 0L)
       key <- input$regional_anchor
@@ -1132,16 +1570,36 @@ tceq_dashboard_server <- function(
       regional_events[row, , drop = FALSE]
     })
 
-    shiny::observeEvent(regional_anchor(), {
-      event <- regional_anchor()
+    update_regional_dates_for_event <- function(event) {
       start <- as.Date(event$start_date) - 2L
       end <- as.Date(event$end_date) + 2L
       if (as.integer(end - start) + 1L > 90L) end <- start + 89L
       shiny::updateDateRangeInput(
         session, "regional_dates", start = start, end = end,
-        min = min(station_index$first_date), max = max(station_index$last_date)
+        min = min(regional_stations$first_date), max = max(regional_stations$last_date)
       )
+    }
+
+    shiny::observeEvent(regional_anchor(), {
+      if (!identical(input$event_tabs, "regional")) return()
+      update_regional_dates_for_event(regional_anchor())
     }, ignoreInit = FALSE)
+
+    regional_map_event <- shiny::reactive({
+      key <- input$regional_map_event
+      shiny::req(length(key) == 1L, !is.na(key), nzchar(key))
+      row <- match(key, regional_events$event_key)
+      shiny::req(!is.na(row))
+      regional_events[row, , drop = FALSE]
+    })
+
+    shiny::observeEvent(
+      list(input$regional_map_event, input$event_tabs),
+      {
+        if (!identical(input$event_tabs, "maps")) return()
+        update_regional_dates_for_event(regional_map_event())
+      }, ignoreInit = FALSE
+    )
 
     regional_dates <- shiny::reactive({
       dates <- suppressWarnings(as.Date(input$regional_dates))
@@ -1172,7 +1630,7 @@ tceq_dashboard_server <- function(
         isTRUE(regional_available),
         "Regional caches are unavailable. Run scripts/08i_update_dfw_pm25_dashboard.R."
       ))
-      load_regional("daily")
+      dplyr::bind_rows(load_regional("daily"), regional_portal$daily)
     })
     regional_reach <- shiny::reactive({
       shiny::validate(shiny::need(isTRUE(regional_available), "Regional cache unavailable."))
@@ -1180,13 +1638,21 @@ tceq_dashboard_server <- function(
     })
     regional_links <- shiny::reactive({
       shiny::validate(shiny::need(isTRUE(regional_available), "Regional cache unavailable."))
-      load_regional("links")
+      links <- load_regional("links")
+      if (!any(regional_portal$events$event_type %in% "multi_day")) return(links)
+      if (is.null(regional_portal_links)) {
+        regional_portal_links <<- pm25_build_regional_event_links(
+          regional_events, regional_stations,
+          focal_site = regional_portal$station$aqs_site_id
+        )
+      }
+      dplyr::bind_rows(links, regional_portal_links)
     })
 
     regional_event_filter_data <- shiny::reactive({
       shiny::req(
-        identical(input$dashboard_tabs, "regional"),
-        identical(input$regional_tabs, "Event alignment")
+        identical(input$dashboard_tabs, "events"),
+        identical(input$event_tabs, "regional")
       )
       links <- regional_links()
       aligned <- links |>
@@ -1198,7 +1664,7 @@ tceq_dashboard_server <- function(
         )
       regional_events |>
         dplyr::left_join(
-          station_index |>
+          regional_stations |>
             dplyr::select("aqs_site_id", "site_name") |>
             dplyr::distinct(),
           by = "aqs_site_id"
@@ -1230,13 +1696,13 @@ tceq_dashboard_server <- function(
 
     shiny::observeEvent(
       list(
-        input$dashboard_tabs, input$regional_tabs,
+        input$dashboard_tabs, input$event_tabs,
         input$regional_event_network, input$regional_event_min_days,
         input$regional_event_min_sites
       ),
       {
-        if (!identical(input$dashboard_tabs, "regional") ||
-            !identical(input$regional_tabs, "Event alignment")) return()
+        if (!identical(input$dashboard_tabs, "events") ||
+            !identical(input$event_tabs, "regional")) return()
         data <- regional_filtered_events()
         choices <- if (nrow(data)) {
           stats::setNames(
@@ -1272,7 +1738,7 @@ tceq_dashboard_server <- function(
     })
     regional_spatial <- shiny::reactive({
       shiny::validate(shiny::need(isTRUE(regional_available), "Regional cache unavailable."))
-      load_regional("spatial")
+      pm25_add_portal_spatial_point(load_regional("spatial"), regional_portal)
     })
     regional_validation <- shiny::reactive({
       shiny::validate(shiny::need(isTRUE(regional_available), "Regional cache unavailable."))
@@ -1286,8 +1752,17 @@ tceq_dashboard_server <- function(
     })
     regional_window_reach <- shiny::reactive({
       dates <- regional_dates()
-      regional_reach() |>
-        dplyr::filter(.data$date >= dates[1], .data$date <= dates[2])
+      portal_dates <- intersect(regional_portal$daily$date, seq(dates[1], dates[2], by = "day"))
+      reach <- regional_reach() |>
+        dplyr::filter(
+          .data$date >= dates[1], .data$date <= dates[2], !.data$date %in% portal_dates
+        )
+      if (!length(portal_dates)) return(reach)
+      added <- regional_window_daily() |>
+        dplyr::filter(.data$date %in% portal_dates) |>
+        pm25_daily_reach()
+      dplyr::bind_rows(reach, added) |>
+        dplyr::arrange(.data$date)
     })
     regional_anchor_links <- shiny::reactive({
       links <- regional_links()
@@ -1307,7 +1782,7 @@ tceq_dashboard_server <- function(
           TRUE ~ "Missing"
         ))
       grid <- tidyr::crossing(
-        aqs_site_id = station_index$aqs_site_id,
+        aqs_site_id = regional_stations$aqs_site_id,
         date = seq(dates[1], dates[2], by = "day")
       ) |>
         dplyr::left_join(
@@ -1321,7 +1796,7 @@ tceq_dashboard_server <- function(
           by = c("aqs_site_id", "date")
         ) |>
         dplyr::left_join(
-          station_index |>
+          regional_stations |>
             dplyr::select(
               "aqs_site_id", "site_name", "data_source"
             ),
@@ -1358,7 +1833,17 @@ tceq_dashboard_server <- function(
             dplyr::coalesce(as.character(.data$valid_hours), "0")
           )
         )
-      site_levels <- station_index |>
+      site_levels <- regional_stations |>
+        dplyr::semi_join(
+          grid |>
+            dplyr::group_by(.data$aqs_site_id) |>
+            dplyr::summarise(
+              has_usable_day = any(!.data$status %in% c("Missing", "Incomplete")),
+              .groups = "drop"
+            ) |>
+            dplyr::filter(.data$has_usable_day),
+          by = "aqs_site_id"
+        ) |>
         dplyr::arrange(.data$data_source, .data$site_name) |>
         dplyr::transmute(label = paste0(
           ifelse(.data$data_source == "TCEQ", "TCEQ · ", "AQMesh · "),
@@ -1366,6 +1851,7 @@ tceq_dashboard_server <- function(
         )) |>
         dplyr::pull(.data$label)
       grid |>
+        dplyr::filter(.data$site_label %in% site_levels) |>
         dplyr::mutate(
           status = factor(
             .data$status,
@@ -1492,6 +1978,7 @@ tceq_dashboard_server <- function(
 
     output$regional_overlap_table <- DT::renderDT({
       display <- regional_overlap_display()
+      shiny::req(nrow(display) > 0L)
       DT::datatable(
         display, rownames = FALSE, filter = "top", selection = "single",
         options = list(pageLength = 8, scrollX = TRUE)
@@ -1502,6 +1989,23 @@ tceq_dashboard_server <- function(
             "Lowest core median", "Lowest core IQR"
           ), 1
         )
+    })
+
+    output$regional_overlap_panel <- shiny::renderUI({
+      links <- regional_anchor_links()
+      if (is.null(links) || !nrow(links)) {
+        return(shiny::div(
+          class = "method-note regional-empty-overlap",
+          shiny::strong("No cross-site overlaps for this event."),
+          shiny::div(
+            paste(
+              "The selected MDPE involves only its anchor site, so direct and",
+              "span-only overlap details are not available."
+            )
+          )
+        ))
+      }
+      DT::DTOutput("regional_overlap_table")
     })
 
     regional_peak <- shiny::reactive({
@@ -1543,13 +2047,13 @@ tceq_dashboard_server <- function(
       years <- intersect(years, index$years$year)
       shards <- lapply(years, function(year) load_regional(paste0("hourly_", year)))
       shards <- Filter(Negate(is.null), shards)
-      if (!length(shards)) return(NULL)
-      list(
+      hourly <- if (length(shards)) list(
         timestamp_utc = do.call(c, lapply(shards, `[[`, "timestamp_utc")),
         site_ids = index$site_ids,
         data_source = index$data_source,
         values = do.call(rbind, lapply(shards, `[[`, "values"))
       )
+      pm25_add_portal_hourly(hourly, regional_portal, dates)
     })
 
     regional_frame_sequence <- shiny::reactive({
@@ -1578,13 +2082,19 @@ tceq_dashboard_server <- function(
           value < 1L || value > length(frames)) value <- 1L
       interval <- suppressWarnings(as.integer(input$regional_speed))
       if (length(interval) != 1L || is.na(interval)) interval <- 1000L
-      shiny::sliderInput(
-        "regional_frame", "Animation frame", min = 1L, max = length(frames),
-        value = value, step = 1L,
-        animate = shiny::animationOptions(
+      cached <- rv$regional_animation
+      ready <- !is.null(cached) &&
+        identical(cached$key, regional_surface_key()) &&
+        length(cached$frames) == length(frames)
+      animation <- if (ready && length(frames) > 1L) {
+        shiny::animationOptions(
           interval = interval,
           loop = FALSE, playButton = "Play", pauseButton = "Pause"
         )
+      } else FALSE
+      shiny::sliderInput(
+        "regional_frame", "Animation frame", min = 1L, max = length(frames),
+        value = value, step = 1L, animate = animation
       )
     })
 
@@ -1639,8 +2149,8 @@ tceq_dashboard_server <- function(
           "tceq-set-disabled", list(id = "regional_generate", disabled = FALSE)
         )
         shiny::updateActionButton(
-          session, "regional_generate", label = "Generate & play animation",
-          icon = shiny::icon("play")
+          session, "regional_generate", label = "Generate animation",
+          icon = shiny::icon("film")
         )
       }, add = TRUE)
       surfaces <- vector("list", length(frames))
@@ -1657,15 +2167,8 @@ tceq_dashboard_server <- function(
         key = regional_surface_key(), frames = surfaces
       )
       shiny::updateSliderInput(session, "regional_frame", value = 1L)
-      if (length(frames) > 1L) {
-        session$onFlushed(function() {
-          session$sendCustomMessage(
-            "pm25-start-animation", list(id = "regional_frame")
-          )
-        }, once = TRUE)
-      }
       shiny::showNotification(
-        paste(length(frames), "frames ready; playback started."),
+        paste(length(frames), "frames ready. Use Play to review the animation."),
         type = "message", duration = 4
       )
     }, ignoreInit = TRUE)
@@ -1681,7 +2184,7 @@ tceq_dashboard_server <- function(
           class = "cache-note",
           paste(
             length(frames),
-            "frames are cached. Use Play, Pause, or the frame slider to review them."
+            "frames are cached. Use the Play/Pause control or frame slider to review them."
           )
         ))
       }
@@ -1689,7 +2192,7 @@ tceq_dashboard_server <- function(
         class = "cache-note",
         paste(
           "The current frame is shown now. Generate the",
-          length(frames), "frame animation to cache the sequence and start playback."
+          length(frames), "frame animation to enable smooth playback."
         )
       )
     })
@@ -1709,9 +2212,12 @@ tceq_dashboard_server <- function(
       )
     })
 
-    regional_map_base <- function(network = NULL) {
+    regional_map_base <- function(network = NULL, pm25_only = FALSE) {
       spatial <- regional_spatial()
-      locations <- station_index
+      locations <- regional_stations
+      if (isTRUE(pm25_only)) {
+        locations <- tceq_dashboard_pm25_sites(locations)
+      }
       if (!is.null(network)) {
         locations <- locations[locations$data_source == network, , drop = FALSE]
       }
@@ -1743,7 +2249,7 @@ tceq_dashboard_server <- function(
             locations$data_source == "TCEQ", "#0F766E", "#7C3AED"
           ),
           fillOpacity = 0.9, weight = 2, group = "measurements",
-          label = ~paste(site_name, "·", data_source)
+          label = ~paste(site_name, "·", source_label)
         ) |>
         leaflet::fitBounds(
           spatial$bounds[["west"]], spatial$bounds[["south"]],
@@ -1752,17 +2258,19 @@ tceq_dashboard_server <- function(
     }
 
     output$regional_surface_map <- leaflet::renderLeaflet({
-      regional_map_base()
+      regional_map_base(pm25_only = TRUE)
     })
     output$regional_tceq_map <- leaflet::renderLeaflet({
-      regional_map_base("TCEQ")
+      regional_map_base("TCEQ", pm25_only = TRUE)
     })
     output$regional_aqmesh_map <- leaflet::renderLeaflet({
-      regional_map_base("Dallas AQMesh")
+      regional_map_base("Dallas AQMesh", pm25_only = TRUE)
     })
 
     regional_surface_payload <- function(surface, view, id, frame_labels) {
       spatial <- regional_spatial()
+      # The layer picker is intentionally hidden until ancillary overlays return.
+      layer <- "concentration"
       values <- surface$value
       supported <- surface$supported
       upper <- if (identical(view, "Disagreement")) {
@@ -1770,20 +2278,20 @@ tceq_dashboard_server <- function(
       } else tceq_dashboard_regional_concentration_upper()
       categorical <- NULL
       adaptive_active <- FALSE
-      if (identical(input$regional_layer, "support_count")) {
+      if (identical(layer, "support_count")) {
         values <- if (identical(view, "TCEQ")) surface$tceq$nearby_count else
           if (identical(view, "Dallas AQMesh")) surface$aqmesh$nearby_count else
             surface$nearby_count
         supported <- spatial$grid$inside_region
         upper <- 8
-      } else if (identical(input$regional_layer, "nearest_distance")) {
+      } else if (identical(layer, "nearest_distance")) {
         values <- if (identical(view, "TCEQ")) surface$tceq$nearest_m else
           if (identical(view, "Dallas AQMesh")) surface$aqmesh$nearest_m else
             surface$nearest_m
         values <- values / 1000
         supported <- spatial$grid$inside_region & is.finite(values)
         upper <- 25
-      } else if (identical(input$regional_layer, "network_contribution")) {
+      } else if (identical(layer, "network_contribution")) {
         values <- if (identical(view, "TCEQ")) {
           ifelse(surface$tceq$supported, 1, NA_real_)
         } else if (identical(view, "Dallas AQMesh")) {
@@ -1812,17 +2320,17 @@ tceq_dashboard_server <- function(
       } else if (identical(view, "Dallas AQMesh")) {
         "Dallas AQMesh"
       } else c("TCEQ", "Dallas AQMesh")
-      legend <- if (identical(input$regional_layer, "network_contribution")) {
+      legend <- if (identical(layer, "network_contribution")) {
         list(type = "categorical", title = "Contributing network", sensors = sensors)
       } else {
-        title <- if (identical(input$regional_layer, "support_count")) {
+        title <- if (identical(layer, "support_count")) {
           "Nearby valid sensors"
-        } else if (identical(input$regional_layer, "nearest_distance")) {
+        } else if (identical(layer, "nearest_distance")) {
           "Nearest valid sensor (km)"
         } else if (identical(view, "Disagreement")) {
           "Absolute network difference (µg/m³)"
         } else "PM2.5 (µg/m³)"
-        high <- if (identical(input$regional_layer, "concentration") &&
+        high <- if (identical(layer, "concentration") &&
                     !adaptive_active) {
           paste0(format(round(upper, 1), trim = TRUE), "+")
         } else format(round(upper, 1), trim = TRUE)
@@ -1836,12 +2344,15 @@ tceq_dashboard_server <- function(
       list(
         id = id, rows = rows, cols = columns, values = canvas,
         upper = unname(upper), categorical = categorical,
+        palette = if (identical(view, "Disagreement")) {
+          "disagreement"
+        } else "concentration",
         bounds = as.list(spatial$bounds), fit = FALSE, legend = legend
       )
     }
 
     update_regional_markers <- function(map_id, values, network = NULL) {
-      locations <- station_index
+      locations <- tceq_dashboard_pm25_sites(regional_stations)
       if (!is.null(network)) {
         locations <- locations[locations$data_source == network, , drop = FALSE]
       }
@@ -1849,7 +2360,7 @@ tceq_dashboard_server <- function(
       label <- sprintf(
         "%s · %s<br>PM2.5: %s",
         htmltools::htmlEscape(locations$site_name),
-        htmltools::htmlEscape(locations$data_source),
+        htmltools::htmlEscape(locations$source_label),
         ifelse(
           is.finite(locations$value),
           sprintf("%.1f µg/m³", locations$value), "missing"
@@ -1859,19 +2370,22 @@ tceq_dashboard_server <- function(
         leaflet::clearGroup("measurements") |>
         leaflet::addCircleMarkers(
           lng = ~longitude, lat = ~latitude,
-          radius = ifelse(locations$data_source == "TCEQ", 7, 4),
+          radius = tceq_dashboard_regional_marker_radius(
+            locations$data_source, locations$value
+          ),
           color = ifelse(locations$data_source == "TCEQ", "#0F766E", "#7C3AED"),
           fillColor = ifelse(
             locations$data_source == "TCEQ", "#0F766E", "#7C3AED"
           ),
-          fillOpacity = ifelse(is.finite(locations$value), 0.95, 0.28),
-          weight = 2, group = "measurements", label = lapply(label, htmltools::HTML)
+          fillOpacity = ifelse(is.finite(locations$value), 0.95, 0.24),
+          weight = ifelse(is.finite(locations$value), 2, 1),
+          group = "measurements", label = lapply(label, htmltools::HTML)
         )
     }
 
     shiny::observe({
-      shiny::req(identical(input$dashboard_tabs, "regional"))
-      shiny::req(identical(input$regional_tabs, "Spatial surface"))
+      shiny::req(identical(input$dashboard_tabs, "events"))
+      shiny::req(identical(input$event_tabs, "maps"))
       surface <- regional_surface()
       frames <- regional_frame_sequence()
       frame <- frames[[regional_frame_index()]]
@@ -1914,8 +2428,18 @@ tceq_dashboard_server <- function(
     })
 
     shiny::observeEvent(
-      list(input$regional_tabs, input$regional_compare, input$dashboard_tabs),
+      list(input$event_tabs, input$regional_compare, input$dashboard_tabs),
       {
+        compare_active <- identical(input$dashboard_tabs, "events") &&
+          identical(input$event_tabs, "maps") && isTRUE(input$regional_compare)
+        session$sendCustomMessage(
+          "pm25-map-sync",
+          list(
+            id = "regional-comparison",
+            maps = c("regional_tceq_map", "regional_aqmesh_map"),
+            enabled = compare_active
+          )
+        )
         session$sendCustomMessage(
           "pm25-map-resize",
           c("regional_surface_map", "regional_tceq_map", "regional_aqmesh_map")
@@ -1985,14 +2509,18 @@ tceq_dashboard_server <- function(
         shiny::span(paste0(
           "Supported grid cells: ", format(sum(surface$supported), big.mark = ",")
         )),
+        if (!any(surface$supported)) shiny::span(
+          "No supported surface for this frame. Each network needs at least three nearby, non-collinear sensors with data."
+        ),
         if (is.finite(modeled)) shiny::span(sprintf(
           "Modeled supported area meeting all three MDPE daily thresholds: %.1f%%",
           modeled
         )),
-        if (identical(input$regional_layer, "network_contribution")) shiny::span(
-          "Contribution colors: TCEQ teal · AQMesh purple · both networks amber"
-        ),
-        shiny::span(class = "validation-note", validation_text)
+        shiny::span(
+          class = "validation-note",
+          if (is.null(regional_portal)) validation_text else
+            paste("Validation of baseline network caches:", validation_text)
+        )
       )
     })
 
@@ -2006,6 +2534,437 @@ tceq_dashboard_server <- function(
       shiny::div(
         class = "cache-note",
         "Regional data load only when this section is opened."
+      )
+    })
+
+    regional_measurement_daily <- shiny::reactive({
+      shiny::validate(shiny::need(
+        isTRUE(regional_available),
+        "Regional measurement cache unavailable. Run the one-command updater."
+      ))
+      dplyr::bind_rows(load_regional("measurement_daily"), regional_portal$measurement_daily)
+    })
+
+    spatial_measurement_info <- shiny::reactive({
+      key <- input$spatial_measurement
+      if (is.null(key) || !nzchar(key)) key <- "pm25"
+      unit <- if (identical(key, "temperature")) {
+        tceq_dashboard_temperature_unit(input$spatial_temperature_unit)
+      } else "C"
+      tceq_dashboard_measurement_info(key, unit)
+    })
+
+    spatial_measurement_rows <- shiny::reactive({
+      key <- spatial_measurement_info()$key[[1]]
+      regional_measurement_daily() |>
+        dplyr::filter(.data$measurement == key)
+    })
+
+    shiny::observeEvent(
+      list(input$dashboard_tabs, input$spatial_measurement),
+      {
+        if (!identical(input$dashboard_tabs, "spatial")) return()
+        data <- spatial_measurement_rows() |>
+          dplyr::filter(
+            .data$eligible,
+            is.finite(.data$daily_average) | is.finite(.data$daily_maximum)
+          )
+        if (!nrow(data)) return()
+        bounds <- range(data$date, na.rm = TRUE)
+        start <- max(bounds[1], bounds[2] - 29L)
+        shiny::updateDateRangeInput(
+          session, "spatial_dates", start = start, end = bounds[2],
+          min = bounds[1], max = bounds[2]
+        )
+        rv$spatial_animation <- NULL
+      }, ignoreInit = FALSE
+    )
+
+    spatial_dates <- shiny::reactive({
+      dates <- suppressWarnings(as.Date(input$spatial_dates))
+      shiny::validate(shiny::need(
+        length(dates) == 2L && !anyNA(dates) && dates[1] <= dates[2],
+        "Select a valid spatial-explorer date range."
+      ))
+      shiny::validate(shiny::need(
+        as.integer(dates[2] - dates[1]) + 1L <= 90L,
+        "Spatial-explorer animations are limited to 90 daily frames."
+      ))
+      dates
+    })
+
+    spatial_frame_sequence <- shiny::reactive({
+      dates <- spatial_dates()
+      seq(dates[1], dates[2], by = "day")
+    })
+
+    output$spatial_frame_control <- shiny::renderUI({
+      frames <- spatial_frame_sequence()
+      if (!length(frames)) return(shiny::helpText("No frames are available."))
+      value <- shiny::isolate(input$spatial_frame)
+      if (length(value) != 1L || is.na(value) ||
+          value < 1L || value > length(frames)) value <- 1L
+      interval <- suppressWarnings(as.integer(input$spatial_speed))
+      if (length(interval) != 1L || is.na(interval)) interval <- 1000L
+      cached <- rv$spatial_animation
+      ready <- !is.null(cached) &&
+        identical(cached$key, spatial_surface_key()) &&
+        length(cached$frames) == length(frames)
+      animation <- if (ready && length(frames) > 1L) {
+        shiny::animationOptions(
+          interval = interval, loop = FALSE,
+          playButton = "Play", pauseButton = "Pause"
+        )
+      } else FALSE
+      shiny::sliderInput(
+        "spatial_frame", "Animation frame", min = 1L, max = length(frames),
+        value = value, step = 1L, animate = animation
+      )
+    })
+
+    spatial_frame_index <- shiny::reactive({
+      frames <- spatial_frame_sequence()
+      index <- suppressWarnings(as.integer(input$spatial_frame))
+      if (length(index) != 1L || is.na(index) ||
+          index < 1L || index > length(frames)) index <- 1L
+      index
+    })
+
+    spatial_frame_values <- function(frame) {
+      field <- if (identical(input$spatial_metric, "daily_max")) {
+        "daily_maximum"
+      } else "daily_average"
+      data <- spatial_measurement_rows()
+      data <- data[data$date == as.Date(frame), , drop = FALSE]
+      values <- data[[field]]
+      if (identical(spatial_measurement_info()$key[[1]], "temperature")) {
+        values <- tceq_dashboard_convert_temperature(
+          values, input$spatial_temperature_unit
+        )
+      }
+      values[!data$eligible] <- NA_real_
+      stats::setNames(values, data$aqs_site_id)
+    }
+
+    spatial_surface_key <- shiny::reactive({
+      paste(
+        input$spatial_measurement, input$spatial_metric,
+        input$spatial_map_view,
+        tceq_dashboard_temperature_unit(input$spatial_temperature_unit),
+        paste(spatial_dates(), collapse = ":"),
+        sep = "|"
+      )
+    })
+
+    shiny::observeEvent(input$spatial_generate, {
+      frames <- spatial_frame_sequence()
+      shiny::validate(shiny::need(length(frames), "No frames are available."))
+      spatial <- regional_spatial()
+      rv$spatial_animation <- NULL
+      session$sendCustomMessage(
+        "tceq-set-disabled", list(id = "spatial_generate", disabled = TRUE)
+      )
+      shiny::updateActionButton(
+        session, "spatial_generate", label = "Generating animation…",
+        icon = shiny::icon("spinner", class = "fa-spin")
+      )
+      on.exit({
+        session$sendCustomMessage(
+          "tceq-set-disabled", list(id = "spatial_generate", disabled = FALSE)
+        )
+        shiny::updateActionButton(
+          session, "spatial_generate", label = "Generate animation",
+          icon = shiny::icon("film")
+        )
+      }, add = TRUE)
+      surfaces <- vector("list", length(frames))
+      shiny::withProgress(message = "Generating measurement animation", value = 0, {
+        for (i in seq_along(frames)) {
+          surfaces[[i]] <- pm25_interpolate_surface(
+            spatial_frame_values(frames[[i]]), spatial,
+            view = input$spatial_map_view
+          )
+          shiny::incProgress(1 / length(frames))
+        }
+      })
+      rv$spatial_animation <- list(
+        key = spatial_surface_key(), frames = surfaces
+      )
+      shiny::updateSliderInput(session, "spatial_frame", value = 1L)
+      shiny::showNotification(
+        paste(length(frames), "frames ready. Use Play to review the animation."),
+        type = "message", duration = 4
+      )
+    }, ignoreInit = TRUE)
+
+    output$spatial_animation_status <- shiny::renderUI({
+      frames <- spatial_frame_sequence()
+      cached <- rv$spatial_animation
+      ready <- !is.null(cached) &&
+        identical(cached$key, spatial_surface_key()) &&
+        length(cached$frames) == length(frames)
+      shiny::div(
+        class = "cache-note",
+        if (ready) paste(
+          length(frames),
+          "frames are cached. Use the Play/Pause control or frame slider to review them."
+        ) else paste(
+          "The current daily frame is shown now. Generate the",
+          length(frames), "frame animation to enable smooth playback."
+        )
+      )
+    })
+
+    spatial_surface <- shiny::reactive({
+      frames <- spatial_frame_sequence()
+      shiny::req(length(frames))
+      index <- spatial_frame_index()
+      cached <- rv$spatial_animation
+      if (!is.null(cached) && identical(cached$key, spatial_surface_key()) &&
+          length(cached$frames) >= index) {
+        return(cached$frames[[index]])
+      }
+      pm25_interpolate_surface(
+        spatial_frame_values(frames[[index]]), regional_spatial(),
+        view = input$spatial_map_view
+      )
+    })
+
+    output$spatial_surface_map <- leaflet::renderLeaflet({ regional_map_base() })
+    output$spatial_tceq_map <- leaflet::renderLeaflet({ regional_map_base("TCEQ") })
+    output$spatial_aqmesh_map <- leaflet::renderLeaflet({
+      regional_map_base("Dallas AQMesh")
+    })
+
+    spatial_surface_payload <- function(surface, view, id, frame_labels) {
+      spatial <- regional_spatial()
+      info <- spatial_measurement_info()
+      # The layer picker is intentionally hidden until ancillary overlays return.
+      layer <- "concentration"
+      values <- surface$value
+      supported <- surface$supported
+      lower <- info$fixed_min[[1]]
+      upper <- info$fixed_max[[1]]
+      categorical <- NULL
+      adaptive_active <- FALSE
+      if (identical(view, "Disagreement")) {
+        lower <- 0
+        upper <- max(5, (info$fixed_max[[1]] - info$fixed_min[[1]]) / 4)
+      }
+      if (identical(layer, "support_count")) {
+        values <- if (identical(view, "TCEQ")) surface$tceq$nearby_count else
+          if (identical(view, "Dallas AQMesh")) surface$aqmesh$nearby_count else
+            surface$nearby_count
+        supported <- spatial$grid$inside_region
+        lower <- 0
+        upper <- 8
+      } else if (identical(layer, "nearest_distance")) {
+        values <- if (identical(view, "TCEQ")) surface$tceq$nearest_m else
+          if (identical(view, "Dallas AQMesh")) surface$aqmesh$nearest_m else
+            surface$nearest_m
+        values <- values / 1000
+        supported <- spatial$grid$inside_region & is.finite(values)
+        lower <- 0
+        upper <- 25
+      } else if (identical(layer, "network_contribution")) {
+        values <- if (identical(view, "TCEQ")) {
+          ifelse(surface$tceq$supported, 1, NA_real_)
+        } else if (identical(view, "Dallas AQMesh")) {
+          ifelse(surface$aqmesh$supported, 2, NA_real_)
+        } else match(
+          surface$contribution, c("TCEQ only", "AQMesh only", "Both networks")
+        )
+        supported <- spatial$grid$inside_region & is.finite(values)
+        lower <- 0
+        upper <- 3
+        categorical <- "contribution"
+      } else if (isTRUE(input$spatial_adaptive) &&
+                 (is.null(rv$spatial_animation) ||
+                    !identical(rv$spatial_animation$key, spatial_surface_key())) &&
+                 any(is.finite(values))) {
+        limits <- stats::quantile(values, c(0.01, 0.99), na.rm = TRUE)
+        if (is.finite(limits[[1]]) && is.finite(limits[[2]]) &&
+            limits[[2]] > limits[[1]]) {
+          lower <- unname(limits[[1]])
+          upper <- unname(limits[[2]])
+          adaptive_active <- TRUE
+        }
+      }
+      values[!supported | !spatial$grid$inside_region] <- NA_real_
+      rows <- length(spatial$y_values)
+      columns <- length(spatial$x_values)
+      canvas <- rep(NA_real_, rows * columns)
+      cell <- (spatial$grid$row - 1L) * columns + spatial$grid$column
+      canvas[cell] <- values
+      sensors <- if (identical(view, "TCEQ")) {
+        "TCEQ"
+      } else if (identical(view, "Dallas AQMesh")) {
+        "Dallas AQMesh"
+      } else c("TCEQ", "Dallas AQMesh")
+      legend <- if (identical(layer, "network_contribution")) {
+        list(type = "categorical", title = "Contributing network", sensors = sensors)
+      } else {
+        title <- if (identical(layer, "support_count")) {
+          "Nearby valid sensors"
+        } else if (identical(layer, "nearest_distance")) {
+          "Nearest valid sensor (km)"
+        } else if (identical(view, "Disagreement")) {
+          paste0("Absolute network difference (", info$unit[[1]], ")")
+        } else paste0(info$short_label[[1]], " (", info$unit[[1]], ")")
+        high <- if (identical(layer, "concentration") &&
+                    !adaptive_active && isTRUE(info$zero_based[[1]])) {
+          paste0(format(round(upper, 1), trim = TRUE), "+")
+        } else format(round(upper, 1), trim = TRUE)
+        list(
+          type = "continuous", title = title,
+          low = format(round(lower, 1), trim = TRUE),
+          mid = format(round((lower + upper) / 2, 1), trim = TRUE),
+          high = high, sensors = sensors, frame = as.character(frame_labels)
+        )
+      }
+      if (is.null(legend$frame)) legend$frame <- as.character(frame_labels)
+      list(
+        id = id, rows = rows, cols = columns, values = canvas,
+        lower = unname(lower), upper = unname(upper), categorical = categorical,
+        palette = if (identical(view, "Disagreement")) {
+          "disagreement"
+        } else "concentration",
+        bounds = as.list(spatial$bounds), fit = FALSE, legend = legend
+      )
+    }
+
+    update_spatial_markers <- function(map_id, values, network = NULL) {
+      locations <- regional_stations
+      if (!is.null(network)) {
+        locations <- locations[locations$data_source == network, , drop = FALSE]
+      }
+      locations$value <- unname(values[match(locations$aqs_site_id, names(values))])
+      info <- spatial_measurement_info()
+      label <- sprintf(
+        "%s · %s<br>%s: %s",
+        htmltools::htmlEscape(locations$site_name),
+        htmltools::htmlEscape(locations$source_label), info$short_label[[1]],
+        ifelse(
+          is.finite(locations$value),
+          paste0(sprintf("%.1f", locations$value), " ", info$unit[[1]]), "missing"
+        )
+      )
+      leaflet::leafletProxy(map_id, session = session, data = locations) |>
+        leaflet::clearGroup("measurements") |>
+        leaflet::addCircleMarkers(
+          lng = ~longitude, lat = ~latitude,
+          radius = ifelse(locations$data_source == "TCEQ", 7, 4),
+          color = ifelse(locations$data_source == "TCEQ", "#0F766E", "#7C3AED"),
+          fillColor = ifelse(
+            locations$data_source == "TCEQ", "#0F766E", "#7C3AED"
+          ),
+          fillOpacity = ifelse(is.finite(locations$value), 0.95, 0.28),
+          weight = 2, group = "measurements", label = lapply(label, htmltools::HTML)
+        )
+    }
+
+    shiny::observe({
+      shiny::req(identical(input$dashboard_tabs, "spatial"))
+      surface <- spatial_surface()
+      frames <- spatial_frame_sequence()
+      frame <- frames[[spatial_frame_index()]]
+      frame_labels <- paste0("Date: ", as.character(as.Date(frame)))
+      values <- spatial_frame_values(frame)
+      if (isTRUE(input$spatial_compare)) {
+        tceq_surface <- surface
+        tceq_surface$value <- surface$tceq$value
+        tceq_surface$supported <- surface$tceq$supported
+        aqmesh_surface <- surface
+        aqmesh_surface$value <- surface$aqmesh$value
+        aqmesh_surface$supported <- surface$aqmesh$supported
+        session$sendCustomMessage(
+          "pm25-surface-frame",
+          spatial_surface_payload(
+            tceq_surface, "TCEQ", "spatial_tceq_map", frame_labels
+          )
+        )
+        session$sendCustomMessage(
+          "pm25-surface-frame",
+          spatial_surface_payload(
+            aqmesh_surface, "Dallas AQMesh", "spatial_aqmesh_map", frame_labels
+          )
+        )
+        update_spatial_markers("spatial_tceq_map", values, "TCEQ")
+        update_spatial_markers(
+          "spatial_aqmesh_map", values, "Dallas AQMesh"
+        )
+      } else {
+        session$sendCustomMessage(
+          "pm25-surface-frame",
+          spatial_surface_payload(
+            surface, input$spatial_map_view, "spatial_surface_map", frame_labels
+          )
+        )
+        update_spatial_markers("spatial_surface_map", values)
+      }
+    })
+
+    shiny::observeEvent(
+      list(input$spatial_compare, input$dashboard_tabs),
+      {
+        compare_active <- identical(input$dashboard_tabs, "spatial") &&
+          isTRUE(input$spatial_compare)
+        session$sendCustomMessage(
+          "pm25-map-sync",
+          list(
+            id = "spatial-comparison",
+            maps = c("spatial_tceq_map", "spatial_aqmesh_map"),
+            enabled = compare_active
+          )
+        )
+        session$sendCustomMessage(
+          "pm25-map-resize",
+          c("spatial_surface_map", "spatial_tceq_map", "spatial_aqmesh_map")
+        )
+        session$sendCustomMessage("pm25-sidebar-top", list())
+      }, ignoreInit = TRUE
+    )
+
+    output$spatial_surface_summary <- shiny::renderUI({
+      info <- spatial_measurement_info()
+      frames <- spatial_frame_sequence()
+      frame <- frames[[spatial_frame_index()]]
+      surface <- spatial_surface()
+      statistic <- if (identical(input$spatial_metric, "daily_max")) {
+        "daily maximum"
+      } else "daily average"
+      shiny::div(
+        class = "regional-summary",
+        shiny::strong(paste0(
+          info$label[[1]], " · ", statistic, " · ", as.character(as.Date(frame))
+        )),
+        shiny::span(paste0(
+          "Valid sensors: ", surface$valid_tceq, " TCEQ + ",
+          surface$valid_aqmesh, " AQMesh"
+        )),
+        shiny::span(paste0(
+          "Supported grid cells: ", format(sum(surface$supported), big.mark = ",")
+        )),
+        if (!any(surface$supported)) shiny::span(
+          "No supported surface for this frame. Each network needs at least three nearby, non-collinear sensors with data."
+        ),
+        shiny::span(
+          class = "validation-note",
+          "Daily station values require at least 18 valid hourly observations."
+        )
+      )
+    })
+
+    output$spatial_cache_status <- shiny::renderUI({
+      if (!isTRUE(regional_available)) {
+        return(shiny::div(
+          class = "cache-alert",
+          "Regional measurement cache missing. Run the one-command updater."
+        ))
+      }
+      shiny::div(
+        class = "cache-note",
+        "Measurement-wide daily data load only when Spatial explorer is opened."
       )
     })
 
@@ -2059,6 +3018,40 @@ tceq_dashboard_server <- function(
       ) |>
         dplyr::filter(.data$inside_region)
     })
+    spatial_grid_filename <- shiny::reactive({
+      frame <- spatial_frame_sequence()[[spatial_frame_index()]]
+      name <- paste0(
+        "dfw_", input$spatial_measurement, "_grid_",
+        input$spatial_map_view, "_", as.character(as.Date(frame)), ".csv"
+      )
+      gsub("[^A-Za-z0-9_.-]", "_", name)
+    })
+    spatial_grid_download <- shiny::reactive({
+      surface <- spatial_surface()
+      spatial <- regional_spatial()
+      frame <- spatial_frame_sequence()[[spatial_frame_index()]]
+      info <- spatial_measurement_info()
+      tibble::tibble(
+        date = as.Date(frame),
+        measurement = info$key[[1]],
+        measurement_label = info$label[[1]],
+        unit = info$unit[[1]],
+        statistic = input$spatial_metric,
+        surface_view = input$spatial_map_view,
+        longitude = spatial$grid$longitude,
+        latitude = spatial$grid$latitude,
+        inside_region = spatial$grid$inside_region,
+        supported = surface$supported,
+        interpolated_value = surface$value,
+        tceq_value = surface$tceq$value,
+        aqmesh_value = surface$aqmesh$value,
+        absolute_network_disagreement = surface$disagreement,
+        nearby_sensor_count = surface$nearby_count,
+        nearest_sensor_km = surface$nearest_m / 1000,
+        network_contribution = surface$contribution
+      ) |>
+        dplyr::filter(.data$inside_region)
+    })
 
     shiny::observeEvent(input$download_regional_reach_request, {
       send_csv_download(regional_reach_filename(), regional_window_reach())
@@ -2068,6 +3061,9 @@ tceq_dashboard_server <- function(
     }, ignoreInit = TRUE)
     shiny::observeEvent(input$download_regional_grid_request, {
       send_csv_download(regional_grid_filename(), regional_grid_download())
+    }, ignoreInit = TRUE)
+    shiny::observeEvent(input$download_spatial_grid_request, {
+      send_csv_download(spatial_grid_filename(), spatial_grid_download())
     }, ignoreInit = TRUE)
 
     output$download_regional_reach <- shiny::downloadHandler(
@@ -2082,13 +3078,36 @@ tceq_dashboard_server <- function(
       filename = regional_grid_filename,
       content = function(file) readr::write_csv(regional_grid_download(), file, na = "")
     )
+    output$download_spatial_grid <- shiny::downloadHandler(
+      filename = spatial_grid_filename,
+      content = function(file) readr::write_csv(spatial_grid_download(), file, na = "")
+    )
 
     output$download_hourly <- shiny::downloadHandler(
       filename = function() paste0(
-        selected_site(), "_pm25_", selected_dates()[1], "_", selected_dates()[2], ".csv"
+        selected_site(), "_", selected_measurement(), "_",
+        selected_dates()[1], "_", selected_dates()[2], ".csv"
       ),
       content = function(file) {
-        readr::write_csv(filtered_hourly(), file, na = "")
+        info <- measurement_info()
+        export <- filtered_measurement_hourly() |>
+          dplyr::transmute(
+            aqs_site_id = selected_site(),
+            data_source = site_record()$data_source,
+            date = .data$date,
+            hour = .data$hour,
+            hour_local = .data$hour_lstd,
+            datetime_local = .data$datetime_lstd,
+            datetime_utc = .data$datetime_utc,
+            measurement = selected_measurement(),
+            measurement_label = info$label,
+            unit = info$unit,
+            value = .data$display_value,
+            contributing_records = .data$display_contributors,
+            quality_flags = .data$display_flag,
+            composite_selection = .data$composite_selection
+          )
+        readr::write_csv(export, file, na = "")
       }
     )
     output$download_events <- shiny::downloadHandler(

@@ -14,7 +14,8 @@ source(file.path(root, "R", "dallas_aqmesh.R"))
 
 regional_files <- c(
   "regional_daily.rds", "regional_reach.rds", "regional_event_links.rds",
-  "regional_hourly_index.rds", "spatial_support.rds", "spatial_validation.rds"
+  "regional_measurement_daily.rds", "regional_hourly_index.rds",
+  "spatial_support.rds", "spatial_validation.rds"
 )
 
 regional_manifest_files <- function(manifest) {
@@ -155,18 +156,61 @@ copy_cache_snapshot <- function(from, to) {
     portable_stations, file.path(temporary, "station_index.rds"),
     compress = "gzip"
   )
-  tceq_raw_manifest <- file.path(
-    root, "data", "raw", "tceq_dfw_pm25_monthly", "download_manifest.csv"
-  )
+  first_existing <- function(paths) {
+    paths <- unique(paths[!is.na(paths) & nzchar(paths)])
+    available <- paths[file.exists(paths)]
+    if (length(available)) available[[1]] else NA_character_
+  }
+  tceq_source_manifest <- NA_character_
+  tceq_source_cache <- source_manifest$tceq$source_cache
+  if (!is.null(tceq_source_cache) && dir.exists(tceq_source_cache)) {
+    tceq_cache_manifest <- file.path(tceq_source_cache, "cache_manifest.json")
+    if (file.exists(tceq_cache_manifest)) {
+      tceq_source_manifest <- jsonlite::read_json(
+        tceq_cache_manifest, simplifyVector = TRUE
+      )$raw_manifest_path
+    }
+  }
+  tceq_raw_manifest <- first_existing(c(
+    file.path(
+      root, "data", "raw", "tceq_dfw_pm25_monthly", "download_manifest.csv"
+    ),
+    tceq_source_manifest,
+    file.path(to, "tceq_download_manifest.csv")
+  ))
   require_packages("yaml")
-  dallas_raw_manifest <- file.path(
-    aqmesh_raw_dir(read_config()), "download_manifest.csv"
-  )
+  dallas_source_manifest <- NA_character_
+  dallas_source_import <- source_manifest$dallas_aqmesh$source_import
+  if (!is.null(dallas_source_import) && dir.exists(dallas_source_import)) {
+    import_metadata <- file.path(dallas_source_import, "import_metadata.json")
+    if (file.exists(import_metadata)) {
+      dallas_raw_dir <- jsonlite::read_json(
+        import_metadata, simplifyVector = TRUE
+      )$raw_dir
+      dallas_source_manifest <- file.path(dallas_raw_dir, "download_manifest.csv")
+    }
+  }
+  dallas_raw_manifest <- first_existing(c(
+    file.path(aqmesh_raw_dir(read_config()), "download_manifest.csv"),
+    dallas_source_manifest,
+    file.path(to, "dallas_aqmesh_download_manifest.csv")
+  ))
   provenance <- c(
     tceq_download_manifest = tceq_raw_manifest,
     dallas_aqmesh_download_manifest = dallas_raw_manifest
   )
-  provenance <- provenance[file.exists(provenance)]
+  if (anyNA(provenance)) {
+    stop("Could not locate both raw download manifests for the deployment snapshot.")
+  }
+  expected_hashes <- c(
+    tceq_download_manifest = source_manifest$tceq$raw_manifest_sha256,
+    dallas_aqmesh_download_manifest =
+      source_manifest$dallas_aqmesh$raw_download_manifest_sha256
+  )
+  actual_hashes <- vapply(provenance, sha256_file, character(1))
+  if (!identical(unname(actual_hashes), unname(expected_hashes))) {
+    stop("Raw download manifest hashes do not match the prepared cache manifest.")
+  }
   for (name in names(provenance)) {
     destination <- file.path(temporary, paste0(name, ".csv"))
     if (!file.copy(provenance[[name]], destination)) {
@@ -214,10 +258,22 @@ copy_cache_snapshot <- function(from, to) {
     deployment_manifest, file.path(temporary, "deployment_manifest.json"),
     pretty = TRUE, auto_unbox = TRUE
   )
-  if (dir.exists(to)) unlink(to, recursive = TRUE)
-  if (!file.rename(temporary, to)) {
-    stop("Could not atomically replace the deployment cache at ", to, ".")
+  # Preserve the canonical directory itself. OneDrive can interpret a
+  # delete-and-rename directory swap as a sync conflict and rename the new
+  # snapshot to "deploy_cache 2", leaving the tracked path absent.
+  dir.create(to, recursive = TRUE, showWarnings = FALSE)
+  existing <- list.files(
+    to, all.files = TRUE, full.names = TRUE, no.. = TRUE
+  )
+  if (length(existing)) unlink(existing, recursive = TRUE)
+  staged <- list.files(
+    temporary, all.files = TRUE, full.names = TRUE, no.. = TRUE
+  )
+  copied <- file.copy(staged, to, recursive = TRUE, overwrite = TRUE)
+  if (length(copied) != length(staged) || any(!copied)) {
+    stop("Could not replace the deployment cache contents at ", to, ".")
   }
+  unlink(temporary, recursive = TRUE)
   invisible(to)
 }
 
@@ -234,6 +290,26 @@ if (sync_cache) {
 }
 
 stations <- validate_cache(source_cache)
+portal_snapshot <- file.path(root, "tceq_pm25_dashboard", "aqmesh_portal_snapshot.rds")
+if (file.exists(portal_snapshot)) {
+  portal <- readRDS(portal_snapshot)
+  stopifnot(
+    nrow(portal$metadata) == 1L,
+    !portal$metadata$aqs_site_id %in% stations$aqs_site_id,
+    identical(portal$metadata$data_source, "AQMesh portal"),
+    identical(portal$provenance$workbook, "AQMeshData scaled hourly UTC export"),
+    all(portal$raw_hourly$source_file == portal$provenance$workbook)
+  )
+  if (!is.null(portal$spatial_point)) {
+    spatial <- readRDS(file.path(source_cache, "spatial_support.rds"))
+    stopifnot(
+      is.finite(portal$metadata$latitude), abs(portal$metadata$latitude) <= 90,
+      is.finite(portal$metadata$longitude), abs(portal$metadata$longitude) <= 180,
+      portal$spatial_point$crs == spatial$analysis_crs,
+      is.finite(portal$spatial_point$x), is.finite(portal$spatial_point$y)
+    )
+  } else stopifnot(all(is.na(portal$metadata[c("latitude", "longitude")])))
+}
 if (cache_only) {
   message("Deployment cache validated: ", source_cache)
   return(invisible(source_cache))
@@ -263,9 +339,16 @@ copy_checked(
 )
 for (name in c(
   "utils.R", "tceq_pm25_dashboard.R", "dallas_aqmesh.R",
-    "pm25_regional.R", "tceq_pm25_dashboard_app.R"
+    "pm25_regional.R", "tceq_pm25_dashboard_app.R", "fire_wind.R", "fire_wind_app.R"
   )) {
   copy_checked(file.path(root, "R", name), file.path(stage, "R", name))
+}
+fire_context <- file.path(root, "tceq_pm25_dashboard", "fire_context.rds")
+if (file.exists(fire_context)) {
+  copy_checked(fire_context, file.path(stage, "fire_context.rds"))
+}
+if (file.exists(portal_snapshot)) {
+  copy_checked(portal_snapshot, file.path(stage, basename(portal_snapshot)))
 }
 copy_checked(
   file.path(root, "config", "config.yml"), file.path(stage, "config", "config.yml")

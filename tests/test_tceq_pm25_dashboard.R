@@ -75,6 +75,133 @@ stopifnot(
   !parameter_composite$qa_fallback[parameter_composite$hour == 1L]
 )
 
+# Supplemental TCEQ measurements retain parameter-specific units and QA
+# preference. Negative pollutant values are flags, while below-freezing
+# temperature values remain valid before conversion from Fahrenheit to Celsius.
+supplemental_clean_gas <- tceq_clean_supplemental_measurement(
+  c("12", "-1", "QAS"), "42602"
+)
+supplemental_clean_co <- tceq_clean_supplemental_measurement(
+  c("0.8", "-0.1", "101"), "42101"
+)
+supplemental_clean_pm10_lc <- tceq_clean_supplemental_measurement(
+  c("42", "-1", "QAS"), "85101"
+)
+supplemental_clean_temperature <- tceq_clean_supplemental_measurement(
+  c("32", "-4"), "62101"
+)
+supplemental_temperature_sd <- tceq_clean_supplemental_measurement(
+  "9", "62101", temperature_difference = TRUE
+)
+supplemental_out_of_range <- dplyr::bind_rows(
+  tceq_clean_supplemental_measurement(c("-40", "141"), "62101"),
+  tceq_clean_supplemental_measurement("101", "62201")
+)
+stopifnot(nrow(load_tceq_dfw_supplemental(tempdir(), character())) == 0L)
+stopifnot(
+  supplemental_clean_gas$normalized_value[1] == 12,
+  is.na(supplemental_clean_gas$normalized_value[2]),
+  supplemental_clean_gas$flag[2] == "NEG",
+  supplemental_clean_gas$flag[3] == "QAS",
+  supplemental_clean_co$normalized_value[1] == 0.8,
+  supplemental_clean_co$flag[2] == "NEG",
+  supplemental_clean_co$flag[3] == "OUT_OF_RANGE",
+  supplemental_clean_pm10_lc$normalized_value[1] == 42,
+  supplemental_clean_pm10_lc$flag[2] == "NEG",
+  supplemental_clean_pm10_lc$flag[3] == "QAS",
+  supplemental_clean_temperature$normalized_value[1] == 0,
+  abs(supplemental_clean_temperature$normalized_value[2] + 20) < 1e-8,
+  supplemental_temperature_sd$normalized_value == 5,
+  all(is.na(supplemental_out_of_range$normalized_value)),
+  all(supplemental_out_of_range$flag == "OUT_OF_RANGE")
+)
+supplemental_pm10_raw_test <- tibble::tibble(
+  aqs_site_id = "48_113_9999", site_name = "PM10 priority test",
+  date = as.Date("2024-01-01"), hour = c(0L, 0L, 1L, 1L),
+  hour_lstd = c("00:00", "00:00", "01:00", "01:00"),
+  datetime_lstd = tceq_lstd_datetime(
+    as.Date("2024-01-01"), c(0L, 0L, 1L, 1L)
+  ),
+  parameter_code = c("81102", "85101", "81102", "85101"),
+  measurement_value = c(30, 40, NA, 42),
+  value_flag = c(NA, NA, "QAS", NA),
+  regulatory_qa = c(FALSE, TRUE, FALSE, TRUE)
+)
+supplemental_pm10_hourly_test <- tceq_build_supplemental_hourly(
+  supplemental_pm10_raw_test
+)
+stopifnot(
+  supplemental_pm10_hourly_test$composite_pm10_ug_m3[1] == 30,
+  supplemental_pm10_hourly_test$tceq_pm10_parameter_code[1] == "81102",
+  supplemental_pm10_hourly_test$tceq_pm10_measurement_basis[1] ==
+    "standard_conditions",
+  !supplemental_pm10_hourly_test$tceq_pm10_parameter_fallback[1],
+  supplemental_pm10_hourly_test$tceq_pm10_qa_fallback[1],
+  supplemental_pm10_hourly_test$composite_pm10_ug_m3[2] == 42,
+  supplemental_pm10_hourly_test$tceq_pm10_parameter_code[2] == "85101",
+  supplemental_pm10_hourly_test$tceq_pm10_measurement_basis[2] ==
+    "local_conditions",
+  supplemental_pm10_hourly_test$tceq_pm10_parameter_fallback[2],
+  !supplemental_pm10_hourly_test$tceq_pm10_qa_fallback[2]
+)
+supplemental_raw_test <- tibble::tibble(
+  aqs_site_id = "48_113_0069", site_name = "Dallas Hinton St.",
+  date = as.Date("2024-01-01"), hour = c(0L, 0L, 1L),
+  hour_lstd = c("00:00", "00:00", "01:00"),
+  datetime_lstd = tceq_lstd_datetime(
+    as.Date("2024-01-01"), c(0L, 0L, 1L)
+  ),
+  parameter_code = c("42602", "42602", "62101"),
+  measurement_value = c(10, 100, 20), value_flag = NA_character_,
+  regulatory_qa = c(TRUE, FALSE, NA)
+)
+supplemental_hourly_test <- tceq_build_supplemental_hourly(
+  supplemental_raw_test
+)
+stopifnot(
+  supplemental_hourly_test$composite_no2_ppb[
+    supplemental_hourly_test$hour == 0L
+  ] == 10,
+  supplemental_hourly_test$no2_contributing_records[
+    supplemental_hourly_test$hour == 0L
+  ] == 1L,
+  supplemental_hourly_test$composite_temperature_c[
+    supplemental_hourly_test$hour == 1L
+  ] == 20,
+  supplemental_hourly_test$tceq_temperature_qa_status_unavailable[
+    supplemental_hourly_test$hour == 1L
+  ]
+)
+supplemental_only_test <- tceq_build_supplemental_only_hourly(
+  supplemental_hourly_test
+)
+empty_pm25_raw <- tibble::tibble(
+  aqs_site_id = character(), date = as.Date(character()),
+  parameter_code = character(), source_file = character(),
+  report_block = integer(), poc = integer(), daily_max_ug_m3 = double(),
+  daily_avg_ug_m3 = double(), daily_std_ug_m3 = double(),
+  daily_max_flag = character(), daily_avg_flag = character(),
+  daily_std_flag = character()
+)
+supplemental_only_daily <- tceq_build_daily_summary(
+  supplemental_only_test, empty_pm25_raw
+)
+stopifnot(
+  nrow(supplemental_only_test) == 2L,
+  all(supplemental_only_test$total_records == 0L),
+  all(is.na(supplemental_only_test$composite_pm25_ug_m3)),
+  all(supplemental_only_test$composite_selection == "missing"),
+  supplemental_only_test$composite_no2_ppb[
+    supplemental_only_test$hour == 0L
+  ] == 10,
+  nrow(supplemental_only_daily) == 1L,
+  supplemental_only_daily$valid_hours == 0L,
+  !supplemental_only_daily$event_eligible,
+  nrow(tceq_build_event_index(
+    supplemental_only_test, supplemental_only_daily
+  )) == 0L
+)
+
 make_hourly_test <- function(values, start = "2024-01-01 00:00:00") {
   datetime <- as.POSIXct(start, tz = "UTC") + seq_along(values) * 3600 - 3600
   tibble::tibble(
@@ -267,6 +394,31 @@ stopifnot(
   )
 )
 
+# Measurement-wide regional daily caches retain units outside the data table,
+# require 18 valid hours for mapping, and preserve valid negative temperatures.
+regional_measurement_hourly_fixture <- tibble::tibble(
+  aqs_site_id = "a",
+  date = as.Date("2024-01-01") + rep(0:1, each = 24),
+  composite_pm25_ug_m3 = c(rep(12, 24), rep(18, 17), rep(NA_real_, 7)),
+  composite_temperature_c = c(seq(-5, 18, length.out = 24), rep(20, 24))
+)
+regional_measurement_daily_test <- pm25_build_regional_measurement_daily(
+  regional_measurement_hourly_fixture,
+  tibble::tibble(data_source = "TCEQ")
+)
+stopifnot(
+  identical(sort(unique(regional_measurement_daily_test$measurement)),
+            c("pm25", "temperature")),
+  nrow(regional_measurement_daily_test) == 4L,
+  !regional_measurement_daily_test$eligible[
+    regional_measurement_daily_test$measurement == "pm25" &
+      regional_measurement_daily_test$date == as.Date("2024-01-02")
+  ],
+  min(regional_measurement_daily_test$daily_average[
+    regional_measurement_daily_test$measurement == "temperature"
+  ]) > -5
+)
+
 # IDW requires supported geometry and blends network surfaces by local support.
 regional_spatial_fixture <- list(
   grid = tibble::tibble(
@@ -299,6 +451,39 @@ insufficient_surface <- pm25_interpolate_surface(
   c(t1 = 10, t2 = 20), regional_spatial_fixture, view = "TCEQ"
 )
 stopifnot(!insufficient_surface$supported, is.na(insufficient_surface$value))
+portal_point_fixture <- list(
+  point = list(crs = 3083L, x = 0, y = 2000),
+  station = tibble::tibble(aqs_site_id = "portal", data_source = "Dallas AQMesh"),
+  timestamp_utc = as.POSIXct(c("2024-11-03 06:00:00", "2024-11-03 07:00:00"), tz = "UTC"),
+  hourly_pm25 = c(40, 50)
+)
+portal_window <- as.Date(rep("2024-11-03", 2))
+portal_spatial <- pm25_add_portal_spatial_point(
+  c(regional_spatial_fixture, list(analysis_crs = 3083L)), portal_point_fixture
+)
+portal_only_hourly <- pm25_add_portal_hourly(NULL, portal_point_fixture, portal_window)
+portal_joined_hourly <- pm25_add_portal_hourly(
+  list(
+    timestamp_utc = portal_point_fixture$timestamp_utc[2],
+    values = matrix(c(20, 30), nrow = 1),
+    site_ids = c("q1", "q2"), data_source = rep("Dallas AQMesh", 2)
+  ),
+  portal_point_fixture, portal_window
+)
+portal_only_surface <- pm25_interpolate_surface(c(portal = 40), portal_spatial)
+portal_combined_surface <- pm25_interpolate_surface(
+  portal_joined_hourly$values[2, ], portal_spatial
+)
+stopifnot(
+  identical(portal_only_hourly$timestamp_utc, portal_point_fixture$timestamp_utc),
+  identical(as.numeric(portal_only_hourly$values[, "portal"]), c(40, 50)),
+  all(is.na(portal_joined_hourly$values[1, c("q1", "q2")])),
+  portal_joined_hourly$values[2, "q1"] == 20,
+  portal_only_surface$valid_aqmesh == 1L, !portal_only_surface$supported,
+  portal_combined_surface$valid_aqmesh == 3L, portal_combined_surface$supported,
+  portal_combined_surface$contribution == "AQMesh only",
+  portal_combined_surface$value > 25
+)
 modeled_reach_test <- pm25_surface_modeled_reach(
   list(value = c(25, 30, 24), supported = rep(TRUE, 3)),
   list(value = c(15, 16, 20), supported = rep(TRUE, 3)),
@@ -372,6 +557,28 @@ stopifnot(
   any(grepl("pm25-download-csv", app_ui_source, fixed = TRUE)),
   any(grepl("pm25-client-download", app_ui_source, fixed = TRUE)),
   any(grepl("download_regional_grid_request", app_server_source, fixed = TRUE)),
+  any(grepl("download_spatial_grid_request", app_server_source, fixed = TRUE)),
+  any(grepl("regional_measurement_daily", app_server_source, fixed = TRUE)),
+  any(grepl('"Spatial explorer"', app_ui_source, fixed = TRUE)),
+  any(grepl('"Site Overview"', app_ui_source, fixed = TRUE)),
+  any(grepl('"Trends", value = "trends"', app_ui_source, fixed = TRUE)),
+  any(grepl('"PM2.5 Events", value = "events"', app_ui_source, fixed = TRUE)),
+  any(grepl("input.site_tabs == 'trends'", app_ui_source, fixed = TRUE)),
+  any(grepl('"temperature_unit_control"', app_ui_source, fixed = TRUE)),
+  any(grepl('"spatial_temperature_unit"', app_ui_source, fixed = TRUE)),
+  any(grepl('"regional_overlap_panel"', app_ui_source, fixed = TRUE)),
+  any(grepl("palettes.disagreement", app_ui_source, fixed = TRUE)) ||
+    any(grepl("disagreement:", app_ui_source, fixed = TRUE)),
+  any(grepl("pm25_only = TRUE", app_server_source, fixed = TRUE)),
+  any(grepl("daily_minimum", app_server_source, fixed = TRUE)),
+  !any(grepl('"regional_layer"', app_ui_source, fixed = TRUE)),
+  !any(grepl('"spatial_layer"', app_ui_source, fixed = TRUE)),
+  !any(grepl('"Map layer"', app_ui_source, fixed = TRUE)),
+  any(grepl("pm25-map-sync", app_ui_source, fixed = TRUE)),
+  any(grepl("map.on('moveend'", app_ui_source, fixed = TRUE)),
+  !any(grepl("pm25-start-animation", app_ui_source, fixed = TRUE)),
+  any(grepl('"Generate animation"', app_ui_source, fixed = TRUE)),
+  !any(grepl('"Generate & play animation"', app_ui_source, fixed = TRUE)),
   any(grepl("readr::format_csv", app_server_source, fixed = TRUE))
 )
 public_build_script <- file.path(find_repo_root(), "scripts", "build_shinylive.R")
@@ -388,6 +595,14 @@ if (file.exists(public_build_script)) {
 # Server-level checks use compact in-memory site bundles; no external cache or
 # live TCEQ request is required by the project test suite.
 source(file.path(find_repo_root(), "R", "tceq_pm25_dashboard_app.R"))
+fahrenheit_info <- tceq_dashboard_measurement_info("temperature", "F")
+stopifnot(
+  fahrenheit_info$unit == "°F",
+  fahrenheit_info$fixed_min == 14,
+  fahrenheit_info$fixed_max == 113,
+  identical(tceq_dashboard_temperature_unit("invalid"), "C"),
+  identical(tceq_dashboard_convert_temperature(c(0, 25), "F"), c(32, 77))
+)
 stopifnot(
   identical(
     tceq_dashboard_regional_frame_labels(as.Date("2024-07-01"), "daily_avg"),
@@ -399,6 +614,26 @@ stopifnot(
     ),
     c("Central: 2024-07-01 13:00 CDT", "UTC: 2024-07-01 18:00 UTC")
   )
+)
+measurement_catalog <- tceq_dashboard_measurement_catalog()
+stopifnot(identical(
+  measurement_catalog$key,
+  c(
+    "pm25", "pm10", "no2", "o3", "so2", "co", "tvoc",
+    "temperature", "humidity"
+  )
+))
+tceq_supplemental_display <- tceq_dashboard_measurement_hourly(
+  list(
+    metadata = tibble::tibble(data_source = "TCEQ"),
+    hourly = supplemental_hourly_test
+  ),
+  "no2"
+)
+stopifnot(
+  tceq_supplemental_display$composite_selection[
+    tceq_supplemental_display$hour == 0L
+  ] == "tceq_regulatory_qa_preferred"
 )
 window_bounds <- as.Date(c("2024-01-01", "2024-06-30"))
 latest_30 <- tceq_dashboard_window_dates(
@@ -427,6 +662,31 @@ stopifnot(
 )
 server_hourly_a <- make_hourly_test(c(40, 41, rep(10, 46)))
 server_hourly_b <- make_hourly_test(rep(12, 48))
+server_hourly_b$composite_pm10_ug_m3 <- seq(20, 67)
+server_hourly_b$pm10_flag_summary <- ""
+server_hourly_b$pm10_contributing_records <- 1L
+server_hourly_b$composite_no2_ppb <- seq(5, 52)
+server_hourly_b$no2_flag_summary <- ""
+server_hourly_b$no2_contributing_records <- 1L
+server_hourly_b$composite_o3_ppb <- seq(10, 57)
+server_hourly_b$o3_flag_summary <- ""
+server_hourly_b$o3_contributing_records <- 1L
+server_hourly_b$composite_so2_ppb <- seq(2, 49)
+server_hourly_b$so2_flag_summary <- ""
+server_hourly_b$so2_contributing_records <- 1L
+server_hourly_b$composite_co_ppm <- seq(0.1, 1.04, length.out = 48)
+server_hourly_b$co_flag_summary <- ""
+server_hourly_b$co_contributing_records <- 1L
+server_hourly_b$composite_tvoc_ppb <- seq(1, 48)
+server_hourly_b$tvoc_flag_summary <- ""
+server_hourly_b$tvoc_contributing_records <- 1L
+server_hourly_b$composite_temperature_c <- rep(25, 48)
+server_hourly_b$temperature_flag_summary <- ""
+server_hourly_b$temperature_contributing_records <- 1L
+server_hourly_b$composite_relative_humidity_percent <- rep(50, 48)
+server_hourly_b$humidity_flag_summary <- ""
+server_hourly_b$humidity_contributing_records <- 1L
+server_hourly_b$composite_pm10_ug_m3[1:24] <- NA_real_
 make_server_bundle <- function(site_id, hourly) {
   hourly$aqs_site_id <- site_id
   daily <- hourly |>
@@ -463,6 +723,10 @@ server_bundles <- list(
   site_a = make_server_bundle("site_a", server_hourly_a),
   site_b = make_server_bundle("site_b", server_hourly_b)
 )
+stopifnot(identical(
+  tceq_dashboard_date_bounds(server_bundles$site_b, "pm10"),
+  as.Date(c("2024-01-02", "2024-01-02"))
+))
 server_stations <- tibble::tibble(
   aqs_site_id = c("site_a", "site_b"), site_name = c("A site", "B site"),
   active = c(TRUE, TRUE), last_date = as.Date(c("2024-01-02", "2024-01-02")),
@@ -472,7 +736,7 @@ server_stations <- tibble::tibble(
   data_source = c("TCEQ", "Dallas AQMesh"),
   network_label = c("TCEQ", "City of Dallas AQMesh"),
   source_station_id = c("site_a", "Dallas location 1"),
-  time_label = c("LST", "local time")
+  time_label = c("LST", "local time"), valid_hours = c(48L, 48L)
 )
 server_events <- dplyr::bind_rows(
   server_bundles$site_a$events, server_bundles$site_b$events
@@ -492,10 +756,40 @@ shiny::testServer(
     stopifnot(nrow(available_stations()) == 2L)
     session$setInputs(site = "site_b")
     session$flushReact()
-    stopifnot(selected_site() == "site_b", nrow(filtered_hourly()) == 48L)
+    stopifnot(
+      selected_site() == "site_b", nrow(filtered_hourly()) == 48L,
+      identical(supported_measurements()$key, measurement_catalog$key)
+    )
+    session$setInputs(measurement = "pm10")
+    session$flushReact()
+    stopifnot(
+      selected_measurement() == "pm10",
+      measurement_info()$unit == "µg/m³",
+      nrow(measurement_daily()) == 2L,
+      max(filtered_measurement_hourly()$display_value) == 67
+    )
+    session$setInputs(measurement = "temperature", temperature_unit = "F")
+    session$flushReact()
+    stopifnot(
+      selected_measurement() == "temperature",
+      measurement_info()$unit == "°F",
+      all(measurement_hourly()$display_value == 77),
+      all(measurement_daily()$daily_minimum == 77)
+    )
+    session$setInputs(dashboard_tabs = "events")
+    session$flushReact()
+    stopifnot(
+      selected_measurement() == "pm25",
+      nrow(available_stations()) == 2L
+    )
+    session$setInputs(dashboard_tabs = "site_overview", site_tabs = "overview")
+    session$flushReact()
     session$setInputs(site_map_marker_click = list(id = "site_a"))
     session$flushReact()
-    stopifnot(selected_site() == "site_a", nrow(site_events()) == 1L)
+    stopifnot(
+      selected_site() == "site_a", nrow(site_events()) == 1L,
+      selected_measurement() == "pm25"
+    )
     session$setInputs(event_type = "multi_day")
     session$flushReact()
     stopifnot(nrow(site_events()) == 0L)
@@ -522,7 +816,38 @@ regional_anchor_event <- server_bundles$site_a$events[1, , drop = FALSE] |>
     span_days = 2L, duration_hours = 48,
     core_dates = "2024-01-01|2024-01-02", trough_dates = ""
   )
-regional_server_events <- dplyr::bind_rows(server_events, regional_anchor_event)
+regional_single_site_event <- regional_anchor_event |>
+  dplyr::mutate(
+    aqs_site_id = "site_b", event_id = "MULTI_site_b_20240201",
+    start_date = as.Date("2024-02-01"), end_date = as.Date("2024-02-02"),
+    core_dates = "2024-02-01|2024-02-02"
+  )
+regional_server_events <- dplyr::bind_rows(
+  server_events, regional_anchor_event, regional_single_site_event
+)
+regional_server_stations <- dplyr::bind_rows(
+  server_stations,
+  tibble::tibble(
+    aqs_site_id = "site_c", site_name = "C missing site", active = TRUE,
+    last_date = as.Date("2024-01-02"), first_date = as.Date("2024-01-01"),
+    cams_id = 3L, city = "Test", county = "Test", latitude = 32.9,
+    longitude = -97.1, data_source = "TCEQ", network_label = "TCEQ",
+    source_station_id = "site_c", time_label = "LST", valid_hours = 0L
+  )
+)
+stopifnot(
+  identical(
+    tceq_dashboard_pm25_sites(regional_server_stations)$aqs_site_id,
+    c("site_a", "site_b")
+  ),
+  identical(
+    tceq_dashboard_regional_marker_radius(
+      c("TCEQ", "TCEQ", "Dallas AQMesh", "Dallas AQMesh"),
+      c(10, NA, 10, NA)
+    ),
+    c(7, 4.55, 4, 2.6)
+  )
+)
 regional_server_daily <- dplyr::bind_rows(
   tibble::tibble(
     aqs_site_id = "site_a", date = as.Date(c("2024-01-01", "2024-01-02")),
@@ -545,9 +870,35 @@ regional_server_daily <- dplyr::bind_rows(
     parameter_fallback_hours = 0L, event_eligible = TRUE,
     threshold_core = FALSE, event_active = FALSE, event_core = FALSE,
     event_trough = FALSE
+  ),
+  tibble::tibble(
+    aqs_site_id = "site_c", date = as.Date("2024-01-01"),
+    data_source = "TCEQ", valid_hours = 5L,
+    computed_daily_max_ug_m3 = 12, computed_daily_avg_ug_m3 = 8,
+    computed_daily_median_ug_m3 = 7, computed_daily_iqr_ug_m3 = 3,
+    qa_fallback_hours = 0L, parameter_fallback_hours = 0L,
+    event_eligible = FALSE, threshold_core = FALSE, event_active = FALSE,
+    event_core = FALSE, event_trough = FALSE
   )
 )
 regional_server_reach <- pm25_daily_reach(regional_server_daily)
+regional_server_measurements <- dplyr::bind_rows(
+  regional_server_daily |>
+    dplyr::transmute(
+      .data$aqs_site_id, .data$date, .data$data_source,
+      measurement = "pm25", .data$valid_hours,
+      daily_average = .data$computed_daily_avg_ug_m3,
+      daily_maximum = .data$computed_daily_max_ug_m3,
+      eligible = .data$event_eligible
+    ),
+  tibble::tibble(
+    aqs_site_id = c("site_a", "site_b"),
+    date = as.Date("2024-01-01"),
+    data_source = c("TCEQ", "Dallas AQMesh"),
+    measurement = "temperature", valid_hours = 24L,
+    daily_average = c(12, 14), daily_maximum = c(18, 20), eligible = TRUE
+  )
+)
 regional_server_links <- tibble::tibble(
   anchor_event_key = "site_a::MULTI_site_a_20240101",
   relationship = "shared_core", other_data_source = "Dallas AQMesh",
@@ -565,38 +916,53 @@ regional_loader <- function(name) switch(
   daily = regional_server_daily,
   reach = regional_server_reach,
   links = regional_server_links,
+  measurement_daily = regional_server_measurements,
   spatial = regional_spatial_fixture,
   NULL
 )
 shiny::testServer(
   tceq_dashboard_server(
-    server_stations, regional_server_events,
+    regional_server_stations, regional_server_events,
     load_bundle = function(site_id) server_bundles[[site_id]],
     load_regional = regional_loader, regional_available = TRUE
   ),
   {
     session$setInputs(
-      dashboard_tabs = "regional",
-      regional_tabs = "Event alignment",
+      dashboard_tabs = "events",
+      event_tabs = "regional",
       regional_anchor = "site_a::MULTI_site_a_20240101",
       regional_dates = as.Date(c("2024-01-01", "2024-01-02")),
       regional_event_network = "All", regional_event_min_days = "2",
       regional_event_min_sites = "2",
       regional_metric = "daily_avg", regional_map_view = "Combined",
-      regional_layer = "concentration"
+      regional_compare = FALSE
     )
     session$flushReact()
     stopifnot(
       regional_anchor()$event_id == "MULTI_site_a_20240101",
-      nrow(regional_window_daily()) == 4L,
+      nrow(regional_window_daily()) == 5L,
       nrow(regional_window_reach()) == 2L,
       nrow(regional_anchor_links()) == 1L,
       regional_anchor_links()$relationship == "shared_core",
       nrow(regional_filtered_events()) == 1L,
       regional_filtered_events()$aligned_sites == 2L,
-      regional_frame_index() == 1L
+      regional_frame_index() == 1L,
+      !any(grepl(
+        "C missing site", as.character(regional_alignment_data()$site_label),
+        fixed = TRUE
+      ))
     )
-    session$setInputs(regional_tabs = "Spatial surface", regional_generate = 1L)
+    session$setInputs(
+      regional_event_min_sites = "1",
+      regional_anchor = "site_b::MULTI_site_b_20240201"
+    )
+    session$flushReact()
+    stopifnot(nrow(regional_anchor_links()) == 0L)
+    session$setInputs(
+      event_tabs = "maps",
+      regional_map_event = "site_a::MULTI_site_a_20240101",
+      regional_generate = 1L
+    )
     session$flushReact()
     fixed_scale_payload <- regional_surface_payload(
       regional_surface(), "Combined", "regional_surface_map",
@@ -608,9 +974,15 @@ shiny::testServer(
       identical(rv$regional_animation$key, regional_surface_key()),
       length(rv$regional_animation$frames) == 2L,
       fixed_scale_payload$upper == 30,
+      identical(fixed_scale_payload$palette, "concentration"),
       identical(fixed_scale_payload$legend$high, "30+"),
       identical(fixed_scale_payload$legend$frame, "Date: 2024-01-01")
     )
+    disagreement_payload <- regional_surface_payload(
+      regional_surface(), "Disagreement", "regional_surface_map",
+      "Date: 2024-01-01"
+    )
+    stopifnot(identical(disagreement_payload$palette, "disagreement"))
     download <- session$.__enclos_env__$private$file_generators$get(
       session$ns("download_regional_grid")
     )
@@ -628,5 +1000,42 @@ shiny::testServer(
     )
     session$setInputs(download_regional_grid_request = 1L)
     session$flushReact()
+
+    session$setInputs(
+      dashboard_tabs = "spatial", spatial_measurement = "temperature",
+      spatial_metric = "daily_avg", spatial_map_view = "Combined",
+      spatial_adaptive = FALSE,
+      spatial_compare = FALSE, spatial_speed = "1000",
+      spatial_temperature_unit = "C",
+      spatial_dates = as.Date(c("2024-01-01", "2024-01-01"))
+    )
+    session$flushReact()
+    spatial_payload <- spatial_surface_payload(
+      spatial_surface(), "Combined", "spatial_surface_map", "Date: 2024-01-01"
+    )
+    stopifnot(
+      spatial_frame_index() == 1L,
+      spatial_payload$lower == -10,
+      spatial_payload$upper == 45,
+      identical(spatial_payload$legend$title, "Temperature (°C)")
+    )
+    session$setInputs(spatial_temperature_unit = "F")
+    session$flushReact()
+    spatial_payload_f <- spatial_surface_payload(
+      spatial_surface(), "Combined", "spatial_surface_map", "Date: 2024-01-01"
+    )
+    stopifnot(
+      spatial_payload_f$lower == 14,
+      spatial_payload_f$upper == 113,
+      identical(spatial_payload_f$legend$title, "Temperature (°F)"),
+      identical(spatial_payload_f$palette, "concentration")
+    )
+    spatial_disagreement_payload <- spatial_surface_payload(
+      spatial_surface(), "Disagreement", "spatial_surface_map",
+      "Date: 2024-01-01"
+    )
+    stopifnot(identical(
+      spatial_disagreement_payload$palette, "disagreement"
+    ))
   }
 )
